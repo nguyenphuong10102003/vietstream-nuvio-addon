@@ -48,7 +48,7 @@ function resolveUrl(base, u) {
 }
 
 /**
- * Bộ lọc bóc tách quảng cáo KKPhim (HASH8.ts + cắt khối #EXT-X-DISCONTINUITY)
+ * Bộ lọc bóc tách quảng cáo KKPhim (chỉ cắt đúng khối quảng cáo ~15-30s, không cắt nhầm phần phim sau 13:59)
  */
 function stripAdsFromM3u8(text, playlistUrl) {
   const lines = text.split(/\r?\n/);
@@ -153,6 +153,7 @@ function stripAdsFromM3u8(text, playlistUrl) {
   const mainKey = topKey(keyCounts);
   const mainDur = parseFloat(topKey(durCounts) || '0');
 
+  // 1. Đánh dấu các segment khác biệt rõ rệt về thư mục, cấu trúc tên file hoặc khóa mã hóa
   const isAd = segments.map((s) =>
     Boolean(
       (mainDir && s.dir !== mainDir) ||
@@ -162,9 +163,9 @@ function stripAdsFromM3u8(text, playlistUrl) {
     )
   );
 
+  // 2. Xử lý khối quảng cáo ngay sau #EXT-X-DISCONTINUITY (giới hạn chặt tối đa 35s / 15 segments)
   for (let d = 0; d < segments.length; d++) {
     if (segments[d].afterDiscontinuity) {
-      const prevSeg = d > 0 ? segments[d - 1] : null;
       let nextDisIdx = -1;
       for (let nx = d + 1; nx < segments.length; nx++) {
         if (segments[nx].afterDiscontinuity) {
@@ -173,32 +174,29 @@ function stripAdsFromM3u8(text, playlistUrl) {
         }
       }
 
-      if (nextDisIdx !== -1 && (nextDisIdx - d) <= 45) {
-        for (let k = d; k < nextDisIdx; k++) isAd[k] = true;
-        continue;
+      // Trường hợp A: Có cặp #EXT-X-DISCONTINUITY kẹp 2 đầu và tổng thời lượng <= 45 giây
+      if (nextDisIdx !== -1) {
+        let blockDur = 0;
+        for (let k = d; k < nextDisIdx; k++) blockDur += segments[k].dur;
+        if (blockDur > 0 && blockDur <= 45) {
+          for (let k = d; k < nextDisIdx; k++) isAd[k] = true;
+          continue;
+        }
       }
 
-      const seqReset =
-        prevSeg &&
-        prevSeg.seqNum !== null &&
-        segments[d].seqNum !== null &&
-        segments[d].seqNum <= 35 &&
-        prevSeg.seqNum > 40;
-
-      let cutCount = 0;
-      const limit = Math.min(segments.length, d + 45);
+      // Trường hợp B: Không có DISCONTINUITY kết thúc -> chỉ cắt các segment có thời lượng khác chuẩn hoặc tên khác chuẩn (tối đa 35s)
+      let accDur = 0;
+      const limit = Math.min(segments.length, d + 15);
       for (let m = d; m < limit; m++) {
         if (m > d && segments[m].afterDiscontinuity) break;
-        const durDiff = Math.abs(segments[m].dur - mainDur) > 0.15;
-        const stillInReset =
-          seqReset &&
-          segments[m].seqNum !== null &&
-          segments[m].seqNum < prevSeg.seqNum;
+        accDur += segments[m].dur;
+        if (accDur > 35) break;
 
-        if (isAd[m] || (seqReset ? stillInReset : durDiff)) {
+        const durDiff = Math.abs(segments[m].dur - mainDur) > 0.15;
+        if (isAd[m] || durDiff) {
           isAd[m] = true;
-          cutCount++;
-        } else if (cutCount > 0) {
+        } else {
+          // Gặp segment có thời lượng + tên file chuẩn của phim -> dừng cắt ngay lập tức
           break;
         }
       }
@@ -227,9 +225,6 @@ function stripAdsFromM3u8(text, playlistUrl) {
   return cleanLines.join('\n');
 }
 
-// Chỉnh sửa playlist:
-// - Với chế độ VN Proxy (KKPhim): chỉ bọc sub-manifest (.m3u8) qua Render, giữ nguyên link .ts gốc để phát trực tiếp!
-// - Với proxy thường (NguonC...): bọc toàn bộ segment qua /hls/seg như cũ.
 function rewriteM3u8(text, targetUrl, ref, origin, base, directTsMode = false) {
   const processedText = directTsMode ? stripAdsFromM3u8(text, targetUrl) : text;
 
@@ -273,7 +268,6 @@ router.get('/hls/manifest.m3u8', async (req, res) => {
       text = await fetchM3u8WithFreeVnProxy(target, ref || 'https://phimapi.com/');
     }
 
-    // Dự phòng: nếu proxy VN lỗi/chết -> thử fetch trực tiếp hoặc chuyển hướng về link gốc
     if (!text) {
       const up = await fetch(target, { headers: upstreamHeaders(ref, origin, req.headers.range), redirect: 'follow' });
       const ct = up.headers.get('content-type') || '';
