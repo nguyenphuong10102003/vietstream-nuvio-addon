@@ -83,6 +83,9 @@ function wrapProxy(stream, baseUrl) {
     const h = (stream.behaviorHints && stream.behaviorHints.proxyHeaders && stream.behaviorHints.proxyHeaders.request) || {};
     const vnFlag = isKkphim ? '&vn=1' : '';
     stream.url = `${baseUrl}/hls/manifest.m3u8?url=${b64e(stream.url)}&ref=${b64e(h.Referer || 'https://phimapi.com/')}&origin=${b64e(h.Origin || '')}${vnFlag}`;
+    if (isKkphim && stream.title) {
+      stream.title += '\n🛡️ Đã lọc quảng cáo • Direct TS';
+    }
   }
   return stream;
 }
