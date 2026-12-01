@@ -77,9 +77,12 @@ function shouldProxy(providerId) {
 
 function wrapProxy(stream, baseUrl) {
   const pid = stream._providerId;
-  if (stream.url && shouldProxy(pid)) {
+  const isKkphim = pid === 'kkphim' || (stream.url && /kvp726\.com/i.test(stream.url));
+
+  if (stream.url && (isKkphim || shouldProxy(pid))) {
     const h = (stream.behaviorHints && stream.behaviorHints.proxyHeaders && stream.behaviorHints.proxyHeaders.request) || {};
-    stream.url = `${baseUrl}/hls/manifest.m3u8?url=${b64e(stream.url)}&ref=${b64e(h.Referer || '')}&origin=${b64e(h.Origin || '')}`;
+    const vnFlag = isKkphim ? '&vn=1' : '';
+    stream.url = `${baseUrl}/hls/manifest.m3u8?url=${b64e(stream.url)}&ref=${b64e(h.Referer || 'https://phimapi.com/')}&origin=${b64e(h.Origin || '')}${vnFlag}`;
   }
   return stream;
 }
