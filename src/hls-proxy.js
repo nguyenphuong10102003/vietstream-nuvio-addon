@@ -3,11 +3,7 @@
 const express = require('express');
 const { Readable } = require('node:stream');
 const { CONFIG } = require('./config');
-
-// HLS proxy gọn nhẹ: bọc m3u8 + segment, gắn thêm User-Agent / Referer / Origin
-// cho những nguồn chặn referer (VD link StreamC của NguonC).
-//   /hls/manifest.m3u8?url=<b64>&ref=<b64>&origin=<b64>
-//   /hls/seg?url=<b64>&ref=<b64>&origin=<b64>
+const { fetchM3u8WithFreeVnProxy } = require('./vn-proxy-fetcher');
 
 const router = express.Router();
 
@@ -38,8 +34,9 @@ function upstreamHeaders(ref, origin, range) {
   return h;
 }
 
-function proxify(base, target, ref, origin, isManifest) {
-  return `${base}/hls/${isManifest ? 'manifest.m3u8' : 'seg'}?url=${b64e(target)}&ref=${b64e(ref)}&origin=${b64e(origin)}`;
+function proxify(base, target, ref, origin, isManifest, useVnProxy = false) {
+  const vnParam = useVnProxy && isManifest ? '&vn=1' : '';
+  return `${base}/hls/${isManifest ? 'manifest.m3u8' : 'seg'}?url=${b64e(target)}&ref=${b64e(ref)}&origin=${b64e(origin)}${vnParam}`;
 }
 
 function resolveUrl(base, u) {
@@ -50,9 +47,193 @@ function resolveUrl(base, u) {
   }
 }
 
-// Chỉnh sửa playlist: mọi URI con (segment/key/variant) đều trỏ về proxy
-function rewriteM3u8(text, targetUrl, ref, origin, base) {
-  return text
+/**
+ * Bộ lọc bóc tách quảng cáo KKPhim (HASH8.ts + cắt khối #EXT-X-DISCONTINUITY)
+ */
+function stripAdsFromM3u8(text, playlistUrl) {
+  const lines = text.split(/\r?\n/);
+  const headerLines = [];
+  const segments = [];
+  let pendingTags = [];
+  let currentExtinf = null;
+  let currentDur = 0;
+  let sawDiscontinuity = false;
+  let currentKey = '';
+  let inHeader = true;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line === '#EXT-X-ENDLIST') continue;
+
+    if (line === '#EXT-X-DISCONTINUITY') {
+      inHeader = false;
+      sawDiscontinuity = true;
+      continue;
+    }
+
+    if (line.startsWith('#EXT-X-KEY:')) {
+      inHeader = false;
+      currentKey = line;
+      pendingTags.push(line);
+      continue;
+    }
+
+    if (inHeader && !line.startsWith('#EXTINF:')) {
+      headerLines.push(line);
+      continue;
+    }
+
+    inHeader = false;
+
+    if (line.startsWith('#EXTINF:')) {
+      currentExtinf = line;
+      currentDur = parseFloat(line.replace('#EXTINF:', '').split(',')[0]) || 0;
+    } else if (line.startsWith('#')) {
+      pendingTags.push(line);
+    } else {
+      const absUrl = resolveUrl(playlistUrl, line) || line;
+      const cleanU = absUrl.split('?')[0];
+      const dir = cleanU.substring(0, cleanU.lastIndexOf('/'));
+      const filename = cleanU.substring(cleanU.lastIndexOf('/') + 1);
+      const shape = filename.replace(/[a-zA-Z]/g, 'A').replace(/\d/g, '0');
+      const numMatch = filename.match(/(\d+)(?!.*\d)/);
+      const seqNum = numMatch ? parseInt(numMatch[1], 10) : null;
+
+      segments.push({
+        url: absUrl,
+        dir,
+        filename,
+        shape,
+        seqNum,
+        dur: currentDur,
+        extinf: currentExtinf,
+        tags: pendingTags,
+        key: currentKey,
+        afterDiscontinuity: sawDiscontinuity
+      });
+
+      pendingTags = [];
+      currentExtinf = null;
+      currentDur = 0;
+      sawDiscontinuity = false;
+    }
+  }
+
+  if (!segments.length) return text;
+
+  const dirCounts = {};
+  const shapeCounts = {};
+  const keyCounts = {};
+  const durCounts = {};
+
+  for (const seg of segments) {
+    dirCounts[seg.dir] = (dirCounts[seg.dir] || 0) + 1;
+    const normalizedShape = /^[a-zA-Z0-9]{8}\.ts$/i.test(seg.filename) ? 'HASH8.ts' : seg.shape;
+    seg.normalizedShape = normalizedShape;
+    shapeCounts[normalizedShape] = (shapeCounts[normalizedShape] || 0) + 1;
+    keyCounts[seg.key] = (keyCounts[seg.key] || 0) + 1;
+    const durKey = seg.dur.toFixed(1);
+    durCounts[durKey] = (durCounts[durKey] || 0) + 1;
+  }
+
+  const topKey = (obj) => {
+    let bestK = '';
+    let bestV = -1;
+    for (const [k, v] of Object.entries(obj)) {
+      if (v > bestV) {
+        bestV = v;
+        bestK = k;
+      }
+    }
+    return bestK;
+  };
+
+  const mainDir = topKey(dirCounts);
+  const mainShape = topKey(shapeCounts);
+  const mainKey = topKey(keyCounts);
+  const mainDur = parseFloat(topKey(durCounts) || '0');
+
+  const isAd = segments.map((s) =>
+    Boolean(
+      (mainDir && s.dir !== mainDir) ||
+      (mainShape && s.normalizedShape !== mainShape) ||
+      (s.key !== mainKey) ||
+      /(ads|ad|quangcao|promo|intro_ad|banner|adjump|preroll|midroll)/i.test(s.url)
+    )
+  );
+
+  for (let d = 0; d < segments.length; d++) {
+    if (segments[d].afterDiscontinuity) {
+      const prevSeg = d > 0 ? segments[d - 1] : null;
+      let nextDisIdx = -1;
+      for (let nx = d + 1; nx < segments.length; nx++) {
+        if (segments[nx].afterDiscontinuity) {
+          nextDisIdx = nx;
+          break;
+        }
+      }
+
+      if (nextDisIdx !== -1 && (nextDisIdx - d) <= 45) {
+        for (let k = d; k < nextDisIdx; k++) isAd[k] = true;
+        continue;
+      }
+
+      const seqReset =
+        prevSeg &&
+        prevSeg.seqNum !== null &&
+        segments[d].seqNum !== null &&
+        segments[d].seqNum <= 35 &&
+        prevSeg.seqNum > 40;
+
+      let cutCount = 0;
+      const limit = Math.min(segments.length, d + 45);
+      for (let m = d; m < limit; m++) {
+        if (m > d && segments[m].afterDiscontinuity) break;
+        const durDiff = Math.abs(segments[m].dur - mainDur) > 0.15;
+        const stillInReset =
+          seqReset &&
+          segments[m].seqNum !== null &&
+          segments[m].seqNum < prevSeg.seqNum;
+
+        if (isAd[m] || (seqReset ? stillInReset : durDiff)) {
+          isAd[m] = true;
+          cutCount++;
+        } else if (cutCount > 0) {
+          break;
+        }
+      }
+    }
+  }
+
+  const cleanLines = [...headerLines];
+  let kept = 0;
+  let removed = 0;
+
+  for (let r = 0; r < segments.length; r++) {
+    const segItem = segments[r];
+    if (isAd[r]) {
+      removed++;
+      continue;
+    }
+    if (segItem.tags.length > 0) cleanLines.push(...segItem.tags);
+    if (segItem.extinf) cleanLines.push(segItem.extinf);
+    cleanLines.push(segItem.url);
+    kept++;
+  }
+
+  if (kept === 0) return text;
+  console.log(`[KKPhim-AdBlock] Giữ ${kept} segments, đã cắt bỏ ${removed} segments quảng cáo.`);
+  cleanLines.push('#EXT-X-ENDLIST');
+  return cleanLines.join('\n');
+}
+
+// Chỉnh sửa playlist:
+// - Với chế độ VN Proxy (KKPhim): chỉ bọc sub-manifest (.m3u8) qua Render, giữ nguyên link .ts gốc để phát trực tiếp!
+// - Với proxy thường (NguonC...): bọc toàn bộ segment qua /hls/seg như cũ.
+function rewriteM3u8(text, targetUrl, ref, origin, base, directTsMode = false) {
+  const processedText = directTsMode ? stripAdsFromM3u8(text, targetUrl) : text;
+
+  return processedText
     .split('\n')
     .map((line) => {
       const t = line.trim();
@@ -60,12 +241,17 @@ function rewriteM3u8(text, targetUrl, ref, origin, base) {
       if (t.startsWith('#')) {
         return line.replace(/URI="([^"]+)"/g, (m, uri) => {
           const abs = resolveUrl(targetUrl, uri);
-          return abs ? `URI="${proxify(base, abs, ref, origin, /\.m3u8(\?|$)/i.test(uri))}"` : m;
+          if (!abs) return m;
+          const isSubManifest = /\.m3u8(\?|$)/i.test(uri);
+          if (directTsMode && !isSubManifest) return `URI="${abs}"`;
+          return `URI="${proxify(base, abs, ref, origin, isSubManifest, directTsMode)}"`;
         });
       }
       const abs = resolveUrl(targetUrl, t);
       if (!abs) return line;
-      return proxify(base, abs, ref, origin, /\.m3u8(\?|$)/i.test(t));
+      const isSubManifest = /\.m3u8(\?|$)/i.test(t);
+      if (directTsMode && !isSubManifest) return abs;
+      return proxify(base, abs, ref, origin, isSubManifest, directTsMode);
     })
     .join('\n');
 }
@@ -75,21 +261,38 @@ router.get('/hls/manifest.m3u8', async (req, res) => {
   const target = b64d(req.query.url);
   const ref = b64d(req.query.ref);
   const origin = b64d(req.query.origin);
+  const useVnProxy = req.query.vn === '1' || /kvp726\.com|phimapi\.com/i.test(target);
+
   if (!/^https?:/i.test(target)) return res.status(400).send('bad url');
+
   try {
-    const up = await fetch(target, { headers: upstreamHeaders(ref, origin, req.headers.range), redirect: 'follow' });
-    const ct = up.headers.get('content-type') || '';
-    const text = await up.text();
-    if (!text.trim().startsWith('#EXTM3U')) {
-      // upstream trả về thứ không phải playlist -> trả nguyên bản
-      res.status(up.status);
-      if (ct) res.set('Content-Type', ct);
-      return res.send(text);
+    let text = null;
+    let finalUrl = target;
+
+    if (useVnProxy) {
+      text = await fetchM3u8WithFreeVnProxy(target, ref || 'https://phimapi.com/');
     }
+
+    // Dự phòng: nếu proxy VN lỗi/chết -> thử fetch trực tiếp hoặc chuyển hướng về link gốc
+    if (!text) {
+      const up = await fetch(target, { headers: upstreamHeaders(ref, origin, req.headers.range), redirect: 'follow' });
+      const ct = up.headers.get('content-type') || '';
+      const raw = await up.text();
+      if (!raw.trim().startsWith('#EXTM3U')) {
+        if (useVnProxy) return res.redirect(302, target);
+        res.status(up.status);
+        if (ct) res.set('Content-Type', ct);
+        return res.send(raw);
+      }
+      text = raw;
+      finalUrl = up.url || target;
+    }
+
     res.set('Content-Type', 'application/vnd.apple.mpegurl');
     res.set('Cache-Control', 'no-cache');
-    res.send(rewriteM3u8(text, up.url || target, ref, origin, base));
+    res.send(rewriteM3u8(text, finalUrl, ref, origin, base, useVnProxy));
   } catch {
+    if (useVnProxy) return res.redirect(302, target);
     res.status(502).send('upstream error');
   }
 });
@@ -104,10 +307,9 @@ router.get('/hls/seg', async (req, res) => {
     const up = await fetch(target, { headers: upstreamHeaders(ref, origin, req.headers.range), redirect: 'follow' });
     const ct = up.headers.get('content-type') || '';
     if (/mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target)) {
-      // playlist biến thể lọt vào seg -> rewrite luôn
       const text = await up.text();
       res.set('Content-Type', 'application/vnd.apple.mpegurl');
-      return res.send(rewriteM3u8(text, up.url || target, ref, origin, base));
+      return res.send(rewriteM3u8(text, up.url || target, ref, origin, base, false));
     }
     res.status(up.status);
     for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
