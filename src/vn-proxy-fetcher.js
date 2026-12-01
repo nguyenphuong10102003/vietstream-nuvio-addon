@@ -1,17 +1,14 @@
-const http = require('http');
-const https = require('https');
-const tls = require('tls');
-const { URL } = require('url');
+'use strict';
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const http = require('node:http');
+const https = require('node:https');
+const tls = require('node:tls');
+const { URL } = require('node:url');
+const { CONFIG } = require('./config');
 
-// Cache danh sách proxy VN trong 5 phút & proxy đang sống tốt trong 10 phút
 let proxyPoolCache = { list: [], expiresAt: 0 };
 let workingProxyCache = { proxy: null, expiresAt: 0 };
 
-/**
- * Lấy danh sách HTTP/HTTPS Proxy Việt Nam miễn phí từ ProxyScrape API & GitHub Mirror
- */
 async function getVietnamProxyList() {
   if (Date.now() < proxyPoolCache.expiresAt && proxyPoolCache.list.length > 0) {
     return proxyPoolCache.list;
@@ -30,7 +27,10 @@ async function getVietnamProxyList() {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 4000);
       try {
-        const res = await fetch(srcUrl, { signal: controller.signal, headers: { 'User-Agent': UA } });
+        const res = await fetch(srcUrl, {
+          signal: controller.signal,
+          headers: { 'User-Agent': CONFIG.userAgent }
+        });
         if (!res.ok) return;
         const text = await res.text();
         const matches = text.match(/\b(?:\d{1,3}\.){3}\d{1,3}:\d{2,5}\b/g);
@@ -53,9 +53,6 @@ async function getVietnamProxyList() {
   return list;
 }
 
-/**
- * Gửi HTTPS GET xuyên qua HTTP Proxy bằng đường hầm CONNECT (không cần thư viện ngoài)
- */
 function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi.com/', timeoutMs = 4500) {
   return new Promise((resolve, reject) => {
     const targetUrl = new URL(targetUrlStr);
@@ -64,6 +61,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
     const targetPort = targetUrl.port ? parseInt(targetUrl.port, 10) : (targetUrl.protocol === 'https:' ? 443 : 80);
 
     let settled = false;
+    let connectReq = null;
     const done = (err, val) => {
       if (settled) return;
       settled = true;
@@ -77,7 +75,6 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
       done(new Error('Proxy timeout'));
     }, timeoutMs);
 
-    // Nếu target là HTTP thường
     if (targetUrl.protocol === 'http:') {
       const req = http.request({
         host: proxyHost,
@@ -86,7 +83,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
         path: targetUrl.href,
         headers: {
           Host: targetUrl.host,
-          'User-Agent': UA,
+          'User-Agent': CONFIG.userAgent,
           Referer: referer
         }
       }, (res) => {
@@ -96,7 +93,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
         res.on('data', (chunk) => { body += chunk; });
         res.on('end', () => {
           if (body.includes('#EXTM3U')) done(null, body);
-          else done(new Error('Invalid M3U8 or Geo-blocked'));
+          else done(new Error('Not M3U8'));
         });
       });
       req.on('error', (e) => done(e));
@@ -104,15 +101,14 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
       return;
     }
 
-    // Nếu target là HTTPS -> Mở đường hầm CONNECT qua HTTP Proxy
-    const connectReq = http.request({
+    connectReq = http.request({
       host: proxyHost,
       port: proxyPort,
       method: 'CONNECT',
       path: `${targetUrl.hostname}:${targetPort}`,
       headers: {
         Host: `${targetUrl.hostname}:${targetPort}`,
-        'User-Agent': UA
+        'User-Agent': CONFIG.userAgent
       }
     });
 
@@ -135,7 +131,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
           createConnection: () => tlsSocket,
           headers: {
             Host: targetUrl.host,
-            'User-Agent': UA,
+            'User-Agent': CONFIG.userAgent,
             Referer: referer,
             Accept: '*/*',
             Connection: 'close'
@@ -151,7 +147,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
           httpsRes.on('end', () => {
             tlsSocket.destroy();
             if (body.includes('#EXTM3U')) done(null, body);
-            else done(new Error('Not M3U8 (blocked or HTML error)'));
+            else done(new Error('Not M3U8 (geo-blocked or HTML)'));
           });
         });
 
@@ -170,11 +166,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
   });
 }
 
-/**
- * Đua song song 6 Proxy Việt Nam ngẫu nhiên để tải M3U8 nhanh nhất
- */
 async function fetchM3u8WithFreeVnProxy(targetUrl, referer = 'https://phimapi.com/') {
-  // 1. Thử lại proxy vừa chạy thành công trước đó (nếu còn hạn 10 phút)
   if (workingProxyCache.proxy && Date.now() < workingProxyCache.expiresAt) {
     try {
       const text = await fetchViaHttpProxy(targetUrl, workingProxyCache.proxy, referer, 4000);
@@ -184,7 +176,6 @@ async function fetchM3u8WithFreeVnProxy(targetUrl, referer = 'https://phimapi.co
     }
   }
 
-  // 2. Lấy danh sách proxy VN và chọn ngẫu nhiên 6 proxy để đua song song
   const pool = await getVietnamProxyList();
   if (!pool.length) return null;
 
@@ -202,7 +193,7 @@ async function fetchM3u8WithFreeVnProxy(targetUrl, referer = 'https://phimapi.co
     console.log(`[VN-Proxy] Thành công qua ${winner.proxy}`);
     return winner.text;
   } catch (_) {
-    console.warn('[VN-Proxy] Toàn bộ 6 proxy thử nghiệm đều thất bại hoặc chậm.');
+    console.warn('[VN-Proxy] Toàn bộ 6 proxy thử nghiệm đều thất bại.');
     return null;
   }
 }
