@@ -10,20 +10,22 @@ let proxyPoolCache = { list: [], expiresAt: 0 };
 let workingProxyCache = { proxy: null, expiresAt: 0 };
 let backgroundWarmerRunning = false;
 
+/**
+ * Tải và gộp danh sách proxy IP Việt Nam từ 5 nguồn công cộng miễn phí
+ */
 async function getVietnamProxyList() {
   if (Date.now() < proxyPoolCache.expiresAt && proxyPoolCache.list.length > 0) {
     return proxyPoolCache.list;
   }
 
-  const sources = [
+  const vnSources = [
     'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=ipport&format=text&country=vn&timeout=5000',
     'https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=VN&ssl=yes&anonymity=all',
     'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/VN/data.txt',
-    'https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt'
+    'https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/VN/data.txt',
+    'https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/by-country/VN.txt'
   ];
 
-  // Lấy 3 nguồn đầu chuyên VN; nếu ít quá mới lấy thêm nguồn tổng hợp
-  const vnSources = sources.slice(0, 3);
   const found = new Set();
 
   await Promise.allSettled(
@@ -42,7 +44,6 @@ async function getVietnamProxyList() {
           matches.forEach((ipPort) => found.add(ipPort.trim()));
         }
       } catch (_) {
-        // Bỏ qua nguồn lỗi
       } finally {
         clearTimeout(timer);
       }
@@ -52,12 +53,12 @@ async function getVietnamProxyList() {
   const list = Array.from(found);
   if (list.length > 0) {
     proxyPoolCache = { list, expiresAt: Date.now() + 10 * 60 * 1000 };
-    console.log(`[VN-Proxy] Đã tải ${list.length} proxy VN miễn phí.`);
+    console.log(`[VN-Proxy] Đã tải ${list.length} proxy VN miễn phí từ ${vnSources.length} nguồn.`);
   }
   return list;
 }
 
-function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi.com/', timeoutMs = 3500) {
+function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi.com/', timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
     const targetUrl = new URL(targetUrlStr);
     const [proxyHost, proxyPortStr] = proxyIpPort.split(':');
@@ -170,10 +171,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
   });
 }
 
-/**
- * Đua theo từng đợt 25 proxy song song (tối đa 3 đợt = 75 proxy trong ~7 giây)
- */
-async function raceProxyBatches(targetUrl, referer, maxBatches = 3, batchSize = 25) {
+async function raceProxyBatches(targetUrl, referer, maxBatches = 4, batchSize = 25) {
   const pool = await getVietnamProxyList();
   if (!pool.length) return null;
 
@@ -187,12 +185,12 @@ async function raceProxyBatches(targetUrl, referer, maxBatches = 3, batchSize = 
     try {
       const winner = await Promise.any(
         batch.map(async (proxy) => {
-          const text = await fetchViaHttpProxy(targetUrl, proxy, referer, 3200);
+          const text = await fetchViaHttpProxy(targetUrl, proxy, referer, 3000);
           return { proxy, text };
         })
       );
       workingProxyCache = { proxy: winner.proxy, expiresAt: Date.now() + 15 * 60 * 1000 };
-      console.log(`[VN-Proxy] Bắt trúng proxy sống ở đợt ${b + 1}: ${winner.proxy}`);
+      console.log(`[VN-Proxy] Bắt trúng proxy công cộng sống ở đợt ${b + 1}: ${winner.proxy}`);
       return winner.text;
     } catch (_) {
       console.log(`[VN-Proxy] Đợt ${b + 1} (${batch.length} proxy) trượt, đang quét tiếp...`);
@@ -201,25 +199,21 @@ async function raceProxyBatches(targetUrl, referer, maxBatches = 3, batchSize = 
   return null;
 }
 
-/**
- * Tự động săn trước 1 proxy VN sống ngay khi server khởi động để cache sẵn
- */
 async function warmUpVietnamProxy() {
   if (backgroundWarmerRunning) return;
   if (workingProxyCache.proxy && Date.now() < workingProxyCache.expiresAt) return;
   backgroundWarmerRunning = true;
   try {
-    // Dùng API phimapi.com để test proxy sống
     const pool = await getVietnamProxyList();
     if (!pool.length) return;
-    const shuffled = pool.slice().sort(() => Math.random() - 0.5).slice(0, 60);
-    for (let i = 0; i < shuffled.length; i += 20) {
-      const batch = shuffled.slice(i, i + 20);
+    const shuffled = pool.slice().sort(() => Math.random() - 0.5).slice(0, 75);
+    for (let i = 0; i < shuffled.length; i += 25) {
+      const batch = shuffled.slice(i, i + 25);
       try {
         const winner = await Promise.any(
           batch.map(async (proxy) => {
             await new Promise((resolve, reject) => {
-              const t = setTimeout(() => { req.destroy(); reject(); }, 2500);
+              const t = setTimeout(() => { req.destroy(); reject(); }, 3000);
               const req = http.request({
                 host: proxy.split(':')[0],
                 port: parseInt(proxy.split(':')[1], 10) || 8080,
@@ -248,22 +242,22 @@ async function warmUpVietnamProxy() {
   }
 }
 
-// Chạy săn proxy ngầm ngay lúc server khởi động
+// Săn ngầm proxy công cộng dự phòng ngay khi khởi động
 setTimeout(() => { warmUpVietnamProxy().catch(() => {}); }, 2000);
 
 async function fetchM3u8WithFreeVnProxy(targetUrl, referer = 'https://phimapi.com/') {
   if (workingProxyCache.proxy && Date.now() < workingProxyCache.expiresAt) {
     try {
-      const text = await fetchViaHttpProxy(targetUrl, workingProxyCache.proxy, referer, 3500);
+      const text = await fetchViaHttpProxy(targetUrl, workingProxyCache.proxy, referer, 3000);
       if (text) return text;
     } catch (_) {
       workingProxyCache = { proxy: null, expiresAt: 0 };
     }
   }
 
-  const text = await raceProxyBatches(targetUrl, referer, 3, 25);
+  const text = await raceProxyBatches(targetUrl, referer, 4, 25);
   if (!text) {
-    console.warn('[VN-Proxy] Đã quét 75 proxy nhưng chưa tìm thấy proxy VN hỗ trợ HTTPS.');
+    console.warn('[VN-Proxy] Cả 100 proxy công cộng đều không phản hồi.');
   }
   return text;
 }
