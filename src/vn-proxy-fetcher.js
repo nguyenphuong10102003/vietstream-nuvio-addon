@@ -58,7 +58,7 @@ async function getVietnamProxyList() {
   return list;
 }
 
-function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi.com/', timeoutMs = 3000) {
+function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi.com/', timeoutMs = 3500) {
   return new Promise((resolve, reject) => {
     const targetUrl = new URL(targetUrlStr);
     const [proxyHost, proxyPortStr] = proxyIpPort.split(':');
@@ -171,7 +171,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
   });
 }
 
-async function raceProxyBatches(targetUrl, referer, maxBatches = 4, batchSize = 25) {
+async function raceProxyBatches(targetUrl, referer, maxBatches = 3, batchSize = 25) {
   const pool = await getVietnamProxyList();
   if (!pool.length) return null;
 
@@ -185,7 +185,7 @@ async function raceProxyBatches(targetUrl, referer, maxBatches = 4, batchSize = 
     try {
       const winner = await Promise.any(
         batch.map(async (proxy) => {
-          const text = await fetchViaHttpProxy(targetUrl, proxy, referer, 3000);
+          const text = await fetchViaHttpProxy(targetUrl, proxy, referer, 3200);
           return { proxy, text };
         })
       );
@@ -206,14 +206,14 @@ async function warmUpVietnamProxy() {
   try {
     const pool = await getVietnamProxyList();
     if (!pool.length) return;
-    const shuffled = pool.slice().sort(() => Math.random() - 0.5).slice(0, 75);
-    for (let i = 0; i < shuffled.length; i += 25) {
-      const batch = shuffled.slice(i, i + 25);
+    const shuffled = pool.slice().sort(() => Math.random() - 0.5).slice(0, 20);
+    for (let i = 0; i < shuffled.length; i += 20) {
+      const batch = shuffled.slice(i, i + 20);
       try {
         const winner = await Promise.any(
           batch.map(async (proxy) => {
             await new Promise((resolve, reject) => {
-              const t = setTimeout(() => { req.destroy(); reject(); }, 3000);
+              const t = setTimeout(() => { req.destroy(); reject(); }, 2500);
               const req = http.request({
                 host: proxy.split(':')[0],
                 port: parseInt(proxy.split(':')[1], 10) || 8080,
@@ -242,22 +242,22 @@ async function warmUpVietnamProxy() {
   }
 }
 
-// Săn ngầm proxy công cộng dự phòng ngay khi khởi động
-setTimeout(() => { warmUpVietnamProxy().catch(() => {}); }, 2000);
+// Lùi 8 giây sau khi khởi động để ưu tiên CPU load danh sách phim trên Nuvio trước
+setTimeout(() => { warmUpVietnamProxy().catch(() => {}); }, 8000);
 
 async function fetchM3u8WithFreeVnProxy(targetUrl, referer = 'https://phimapi.com/') {
   if (workingProxyCache.proxy && Date.now() < workingProxyCache.expiresAt) {
     try {
-      const text = await fetchViaHttpProxy(targetUrl, workingProxyCache.proxy, referer, 3000);
+      const text = await fetchViaHttpProxy(targetUrl, workingProxyCache.proxy, referer, 3500);
       if (text) return text;
     } catch (_) {
       workingProxyCache = { proxy: null, expiresAt: 0 };
     }
   }
 
-  const text = await raceProxyBatches(targetUrl, referer, 4, 25);
+  const text = await raceProxyBatches(targetUrl, referer, 3, 25);
   if (!text) {
-    console.warn('[VN-Proxy] Cả 100 proxy công cộng đều không phản hồi.');
+    console.warn('[VN-Proxy] Cả 75 proxy công cộng đều không phản hồi.');
   }
   return text;
 }
