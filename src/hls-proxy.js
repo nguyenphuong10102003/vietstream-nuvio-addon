@@ -120,12 +120,15 @@ function stripAdsFromM3u8(text, playlistUrl) {
 
   const isAdSegment = (s) => {
     const cleanPath = s.rawLine.split('?')[0];
-    // Mẫu quảng cáo đặc trưng của KKPhim: /v9/<32-hex>/segment_0001.ts hoặc segment_XXXX.ts
-    return (
-      /\/v\d+\/[a-f0-9]{32}\//i.test(cleanPath) ||
-      /(?:^|\/)segment_\d+\.ts$/i.test(cleanPath) ||
-      /(ads|ad|quangcao|promo|banner|adjump|preroll|midroll)/i.test(cleanPath)
-    );
+    // 1. Mẫu đường dẫn / tên file quảng cáo đặc trưng của KKPhim
+    if (/\/v\d+\/[a-f0-9]{32}\//i.test(cleanPath) || /(?:^|\/)segment_\d+\.ts$/i.test(cleanPath)) {
+      return true;
+    }
+    // 2. Chỉ kiểm tra từ khóa quảng cáo nếu segment nằm trong vùng DISCONTINUITY (tránh trùng tên file ngẫu nhiên)
+    if (s.afterDiscontinuity && /(ads|ad|quangcao|promo|banner|adjump|preroll|midroll)/i.test(cleanPath)) {
+      return true;
+    }
+    return false;
   };
 
   const cleanLines = [...headerLines];
