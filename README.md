@@ -13,7 +13,7 @@ Việt theo giao thức addon chuẩn của Stremio nên cài trực tiếp vào
 
 | Nguồn | API | Trạng thái | Ghi chú |
 |---|---|---|---|
-| **KKphim** | `phimapi.com` | ✅ Hoạt động tốt | m3u8 trực tiếp, có sẵn IMDb ID, catalog + thể loại đầy đủ |
+| **KKphim** | `phimapi.com` | ✅ Hoạt động tốt | m3u8 trực tiếp, có sẵn IMDb ID, catalog + thể loại đầy đủ | Có thêm tính năng tách quảng cáo (Direct TS)
 | **K20** | `sc.k-20.xyz` | ✅ Hoạt động tốt | Backend Stremio công khai, gộp NguonC / HH3D / STP / VSMOV / Yan; giữ direct/proxy HLS, headers và subtitles của từng stream |
 | **Xem20 (Xem14 cũ)** | `xem20.net` | 🔐 Tùy chọn | Nguồn Fshare/downfshare yêu cầu tài khoản; chỉ bật khi Render có `XEM20_LOGIN` + `XEM20_PASSWORD` |
 | **NguonC** | `phim.nguonc.com/api` | ✅ Hoạt động tốt | Có m3u8 trực tiếp hoặc link StreamC (addon tự giải mã) |
