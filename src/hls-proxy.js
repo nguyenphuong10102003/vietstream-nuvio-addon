@@ -7,6 +7,15 @@ const { fetchM3u8WithFreeVnProxy } = require('./vn-proxy-fetcher');
 
 const router = express.Router();
 
+// Lưu lại bản M3U8 gần nhất để kiểm tra trực tiếp
+let lastDebugM3u8 = {
+  time: null,
+  url: '',
+  raw: '',
+  cleaned: '',
+  report: ''
+};
+
 function b64e(s) {
   return Buffer.from(String(s == null ? '' : s)).toString('base64url');
 }
@@ -47,9 +56,24 @@ function resolveUrl(base, u) {
   }
 }
 
-/**
- * Bộ lọc bóc tách quảng cáo KKPhim (chỉ cắt đúng khối quảng cáo ~15-30s, không cắt nhầm phần phim sau 13:59)
- */
+// Endpoint xem trực tiếp M3U8 thô và báo cáo cắt quảng cáo
+router.get('/hls/debug', (req, res) => {
+  if (!lastDebugM3u8.raw) {
+    return res.type('text/plain; charset=utf-8').send('Chưa có dữ liệu M3U8 nào được tải. Hãy mở một tập phim KKPhim trên Nuvio trước rồi tải lại trang này.');
+  }
+  const output = [
+    `=== THỜI GIAN: ${lastDebugM3u8.time} ===`,
+    `=== URL: ${lastDebugM3u8.url} ===`,
+    '',
+    '=== BÁO CÁO PHÂN TÍCH ===',
+    lastDebugM3u8.report,
+    '',
+    '=== NỘI DUNG M3U8 GỐC (RAW) ===',
+    lastDebugM3u8.raw
+  ].join('\n');
+  res.type('text/plain; charset=utf-8').send(output);
+});
+
 function stripAdsFromM3u8(text, playlistUrl) {
   const lines = text.split(/\r?\n/);
   const headerLines = [];
@@ -58,7 +82,6 @@ function stripAdsFromM3u8(text, playlistUrl) {
   let currentExtinf = null;
   let currentDur = 0;
   let sawDiscontinuity = false;
-  let currentKey = '';
   let inHeader = true;
 
   for (let i = 0; i < lines.length; i++) {
@@ -68,13 +91,6 @@ function stripAdsFromM3u8(text, playlistUrl) {
     if (line === '#EXT-X-DISCONTINUITY') {
       inHeader = false;
       sawDiscontinuity = true;
-      continue;
-    }
-
-    if (line.startsWith('#EXT-X-KEY:')) {
-      inHeader = false;
-      currentKey = line;
-      pendingTags.push(line);
       continue;
     }
 
@@ -93,22 +109,18 @@ function stripAdsFromM3u8(text, playlistUrl) {
     } else {
       const absUrl = resolveUrl(playlistUrl, line) || line;
       const cleanU = absUrl.split('?')[0];
-      const dir = cleanU.substring(0, cleanU.lastIndexOf('/'));
       const filename = cleanU.substring(cleanU.lastIndexOf('/') + 1);
-      const shape = filename.replace(/[a-zA-Z]/g, 'A').replace(/\d/g, '0');
-      const numMatch = filename.match(/(\d+)(?!.*\d)/);
-      const seqNum = numMatch ? parseInt(numMatch[1], 10) : null;
+      const isHash8 = /^[a-zA-Z0-9]{8}\.ts$/i.test(filename);
 
       segments.push({
+        index: segments.length,
         url: absUrl,
-        dir,
+        rawLine: line,
         filename,
-        shape,
-        seqNum,
+        isHash8,
         dur: currentDur,
         extinf: currentExtinf,
         tags: pendingTags,
-        key: currentKey,
         afterDiscontinuity: sawDiscontinuity
       });
 
@@ -119,86 +131,81 @@ function stripAdsFromM3u8(text, playlistUrl) {
     }
   }
 
+  // Nếu là Master Playlist (chứa #EXT-X-STREAM-INF) thì không lọc
   if (!segments.length) return text;
 
-  const dirCounts = {};
-  const shapeCounts = {};
-  const keyCounts = {};
-  const durCounts = {};
-
-  for (const seg of segments) {
-    dirCounts[seg.dir] = (dirCounts[seg.dir] || 0) + 1;
-    const normalizedShape = /^[a-zA-Z0-9]{8}\.ts$/i.test(seg.filename) ? 'HASH8.ts' : seg.shape;
-    seg.normalizedShape = normalizedShape;
-    shapeCounts[normalizedShape] = (shapeCounts[normalizedShape] || 0) + 1;
-    keyCounts[seg.key] = (keyCounts[seg.key] || 0) + 1;
-    const durKey = seg.dur.toFixed(1);
-    durCounts[durKey] = (durCounts[durKey] || 0) + 1;
-  }
-
-  const topKey = (obj) => {
-    let bestK = '';
-    let bestV = -1;
-    for (const [k, v] of Object.entries(obj)) {
-      if (v > bestV) {
-        bestV = v;
-        bestK = k;
+  const debugLines = [`Tổng số segments: ${segments.length}`];
+  segments.forEach((s, idx) => {
+    if (s.afterDiscontinuity) {
+      debugLines.push(`\n--- Tìm thấy #EXT-X-DISCONTINUITY tại segment #${idx} ---`);
+      const from = Math.max(0, idx - 3);
+      const to = Math.min(segments.length - 1, idx + 18);
+      for (let j = from; j <= to; j++) {
+        const item = segments[j];
+        const mark = j === idx ? '>>> [DISCONTINUITY]' : '   ';
+        debugLines.push(`${mark} #${item.index} | dur=${item.dur}s | file=${item.rawLine}`);
       }
     }
-    return bestK;
-  };
+  });
 
-  const mainDir = topKey(dirCounts);
-  const mainShape = topKey(shapeCounts);
-  const mainKey = topKey(keyCounts);
-  const mainDur = parseFloat(topKey(durCounts) || '0');
+  // Tìm thời lượng segment phổ biến nhất của phim chính
+  const durCounts = {};
+  for (const seg of segments) {
+    const k = seg.dur.toFixed(1);
+    durCounts[k] = (durCounts[k] || 0) + 1;
+  }
+  let mainDur = 0;
+  let maxDurCount = -1;
+  for (const [k, v] of Object.entries(durCounts)) {
+    if (v > maxDurCount) {
+      maxDurCount = v;
+      mainDur = parseFloat(k);
+    }
+  }
+  debugLines.push(`\nmainDur phổ biến nhất: ${mainDur}s (${maxDurCount}/${segments.length} segments)`);
 
-  // 1. Đánh dấu các segment khác biệt rõ rệt về thư mục, cấu trúc tên file hoặc khóa mã hóa
-  const isAd = segments.map((s) =>
-    Boolean(
-      (mainDir && s.dir !== mainDir) ||
-      (mainShape && s.normalizedShape !== mainShape) ||
-      (s.key !== mainKey) ||
-      /(ads|ad|quangcao|promo|intro_ad|banner|adjump|preroll|midroll)/i.test(s.url)
-    )
-  );
+  const isAd = new Array(segments.length).fill(false);
 
-  // 2. Xử lý khối quảng cáo ngay sau #EXT-X-DISCONTINUITY (giới hạn chặt tối đa 35s / 15 segments)
   for (let d = 0; d < segments.length; d++) {
-    if (segments[d].afterDiscontinuity) {
-      let nextDisIdx = -1;
-      for (let nx = d + 1; nx < segments.length; nx++) {
-        if (segments[nx].afterDiscontinuity) {
-          nextDisIdx = nx;
-          break;
-        }
+    if (!segments[d].afterDiscontinuity || d === 0) continue;
+
+    let nextDisIdx = -1;
+    for (let nx = d + 1; nx < segments.length; nx++) {
+      if (segments[nx].afterDiscontinuity) {
+        nextDisIdx = nx;
+        break;
       }
+    }
 
-      // Trường hợp A: Có cặp #EXT-X-DISCONTINUITY kẹp 2 đầu và tổng thời lượng <= 45 giây
-      if (nextDisIdx !== -1) {
-        let blockDur = 0;
-        for (let k = d; k < nextDisIdx; k++) blockDur += segments[k].dur;
-        if (blockDur > 0 && blockDur <= 45) {
-          for (let k = d; k < nextDisIdx; k++) isAd[k] = true;
-          continue;
-        }
+    if (nextDisIdx !== -1) {
+      let blockDur = 0;
+      for (let k = d; k < nextDisIdx; k++) blockDur += segments[k].dur;
+      if (blockDur > 0 && blockDur <= 45) {
+        for (let k = d; k < nextDisIdx; k++) isAd[k] = true;
+        segments[nextDisIdx].keepDiscontinuity = true;
+        continue;
       }
+    }
 
-      // Trường hợp B: Không có DISCONTINUITY kết thúc -> chỉ cắt các segment có thời lượng khác chuẩn hoặc tên khác chuẩn (tối đa 35s)
-      let accDur = 0;
-      const limit = Math.min(segments.length, d + 15);
-      for (let m = d; m < limit; m++) {
-        if (m > d && segments[m].afterDiscontinuity) break;
-        accDur += segments[m].dur;
-        if (accDur > 35) break;
+    let accDur = 0;
+    const prevIsHash8 = segments[d - 1].isHash8;
+    const limit = Math.min(segments.length, d + 15);
 
-        const durDiff = Math.abs(segments[m].dur - mainDur) > 0.15;
-        if (isAd[m] || durDiff) {
-          isAd[m] = true;
-        } else {
-          // Gặp segment có thời lượng + tên file chuẩn của phim -> dừng cắt ngay lập tức
-          break;
-        }
+    for (let m = d; m < limit; m++) {
+      if (m > d && segments[m].afterDiscontinuity) break;
+      accDur += segments[m].dur;
+      if (accDur > 35) break;
+
+      const s = segments[m];
+      const durDiff = Math.abs(s.dur - mainDur) > 0.25;
+      const hashDiff = s.isHash8 !== prevIsHash8;
+      const adKeyword = /(ads|ad|quangcao|promo|banner|adjump|preroll|midroll)/i.test(s.url);
+
+      if (durDiff || hashDiff || adKeyword) {
+        isAd[m] = true;
+      } else {
+        s.keepDiscontinuity = true;
+        break;
       }
     }
   }
@@ -213,14 +220,28 @@ function stripAdsFromM3u8(text, playlistUrl) {
       removed++;
       continue;
     }
+    if (segItem.keepDiscontinuity) {
+      cleanLines.push('#EXT-X-DISCONTINUITY');
+    }
     if (segItem.tags.length > 0) cleanLines.push(...segItem.tags);
     if (segItem.extinf) cleanLines.push(segItem.extinf);
     cleanLines.push(segItem.url);
     kept++;
   }
 
+  debugLines.push(`Kết quả lọc: Giữ ${kept} segments, Cắt ${removed} segments.`);
+  const reportText = debugLines.join('\n');
+  console.log('[KKPhim-Debug]\n' + reportText);
+
+  lastDebugM3u8 = {
+    time: new Date().toISOString(),
+    url: playlistUrl,
+    raw: text,
+    cleaned: cleanLines.join('\n'),
+    report: reportText
+  };
+
   if (kept === 0) return text;
-  console.log(`[KKPhim-AdBlock] Giữ ${kept} segments, đã cắt bỏ ${removed} segments quảng cáo.`);
   cleanLines.push('#EXT-X-ENDLIST');
   return cleanLines.join('\n');
 }
