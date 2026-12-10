@@ -3,6 +3,7 @@
 const BaseProvider = require('./base');
 const { cached, detectAudio, parseEpNum, qualityFromText } = require('../utils');
 const { CONFIG } = require('../config');
+const { fetchHtmlWithFreeVnProxy } = require('../vn-proxy-fetcher');
 
 const K20_SERIES_CATALOGS = [
   'animevietsub-series',
@@ -38,6 +39,27 @@ class K20Provider extends BaseProvider {
       Referer: this.cfg.referer,
       Accept: 'application/json, text/plain, */*'
     };
+  }
+
+  // Gọi trực tiếp trước; nếu bị chặn IP nước ngoài (lỗi / trả về mảng rỗng) tự động thử qua Proxy VN
+  async requestJson(url, opts = {}) {
+    const direct = await this.request(url, opts);
+    if (direct && (!Array.isArray(direct.metas) || direct.metas.length > 0)) {
+      return direct;
+    }
+
+    try {
+      console.log('[K20] Direct rong/bi chan, chuyen sang proxy VN:', url);
+      const raw = await fetchHtmlWithFreeVnProxy(url, this.cfg.referer);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (err) {
+      console.warn('[K20] Loi parse JSON qua proxy VN:', err.message);
+    }
+
+    return direct || null;
   }
 
   catalogEntries(type) {
@@ -85,14 +107,13 @@ class K20Provider extends BaseProvider {
     else if (parseInt(extra.skip, 10) > 0) suffix = `/skip=${parseInt(extra.skip, 10)}.json`;
     else suffix = '.json';
 
-    const data = await this.request(`${this.cfg.apiUrl}/catalog/${reqType}/${catalogId}${suffix}`);
+    const data = await this.requestJson(`${this.cfg.apiUrl}/catalog/${reqType}/${catalogId}${suffix}`);
     return ((data && data.metas) || []).map((meta) => this.normalizeMeta(meta, reqType));
   }
 
   async searchType(query, type) {
     if (!query) return [];
     return (await cached(`k20:search:${type}:${query}`, 10 * 60 * 1000, async () => {
-      // Chỉ cần search trên 1 catalog đại diện (animevietsub-series / animevietsub-movie) để tránh trùng lặp request
       const list = type === 'movie' ? ['animevietsub-movie'] : ['animevietsub-series'];
       const results = await Promise.allSettled(
         list.map((catalogId) => this.fetchCatalog(type, catalogId, { search: query }))
@@ -129,11 +150,15 @@ class K20Provider extends BaseProvider {
     const type = kind === 'series' ? 'series' : 'movie';
     if (extra.search) return (await this.searchType(extra.search, type)).map((item) => this.toMeta(item));
 
+    // Khi duyệt danh mục trang chủ, gọi catalog chính trước để tận dụng cache proxy nhanh nhất
     const entries = this.catalogEntries(type);
-    const results = await Promise.allSettled(
-      entries.map((e) => this.fetchCatalog(e.reqType, e.catalogId, extra))
+    const first = await this.fetchCatalog(entries[0].reqType, entries[0].catalogId, extra);
+    if (entries.length === 1) return first.map((item) => this.toMeta(item));
+
+    const restResults = await Promise.allSettled(
+      entries.slice(1).map((e) => this.fetchCatalog(e.reqType, e.catalogId, extra))
     );
-    return this.mergeItems(results).map((item) => this.toMeta(item));
+    return this.mergeItems([{ status: 'fulfilled', value: first }, ...restResults]).map((item) => this.toMeta(item));
   }
 
   async resolveStream({ title, year, type = 'movie', season = 1, episode = 1 } = {}) {
@@ -160,7 +185,7 @@ class K20Provider extends BaseProvider {
     const native = decodeNativeId(slug);
     if (!native) return null;
     return cached(`k20:detail:${native.type}:${native.id}`, 60 * 60 * 1000, async () => {
-      const data = await this.request(
+      const data = await this.requestJson(
         `${this.cfg.apiUrl}/meta/${native.type}/${encodeURIComponent(native.id)}.json`
       );
       const meta = data && data.meta;
@@ -243,7 +268,7 @@ class K20Provider extends BaseProvider {
     if (!nativeVideoId) return [];
 
     const reqType = detail.nativeType || detail.type;
-    const data = await this.request(
+    const data = await this.requestJson(
       `${this.cfg.apiUrl}/stream/${reqType}/${encodeURIComponent(nativeVideoId)}.json`
     );
     return ((data && data.streams) || [])
