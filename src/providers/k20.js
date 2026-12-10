@@ -4,8 +4,8 @@ const BaseProvider = require('./base');
 const { cached, detectAudio, parseEpNum, qualityFromText } = require('../utils');
 const { CONFIG } = require('../config');
 
-const K20_SERIES_CATALOGS = ['animevietsub-series', 'animevietsub-latest'];
-const K20_MOVIE_CATALOGS = ['animevietsub-movie'];
+const K20_SERIES_CATALOGS = ['k20-series', 'series'];
+const K20_MOVIE_CATALOGS = ['k20-movie', 'movie'];
 
 function encodeNativeId(type, id) {
   return Buffer.from(JSON.stringify({ type, id }), 'utf8').toString('base64url');
@@ -25,28 +25,17 @@ function episodeNumber(video, index) {
   return parseEpNum(video && video.title) || parseInt(video && video.episode, 10) || index + 1;
 }
 
-function normalizeText(str) {
-  return String(str || '')
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 class K20Provider extends BaseProvider {
   get headers() {
     return {
       'User-Agent': CONFIG.userAgent,
-      Referer: this.cfg.referer,
+      Referer: this.cfg.referer || 'https://k-20.xyz/',
       Accept: 'application/json, text/plain, */*'
     };
   }
 
   get baseUrl() {
-    return String(this.cfg.apiUrl || 'https://anime.k-20.xyz').replace(/\/+$/, '');
+    return String(this.cfg.apiUrl || 'https://k-20.xyz').replace(/\/+$/, '');
   }
 
   normalizeMeta(meta, fallbackType) {
@@ -81,32 +70,24 @@ class K20Provider extends BaseProvider {
     };
   }
 
-  async fetchCatalog(reqType, catalogId) {
-    const data = await this.request(`${this.baseUrl}/catalog/${reqType}/${catalogId}.json`);
+  async fetchCatalog(reqType, catalogId, extra = {}) {
+    const parts = [];
+    if (extra.search) parts.push(`search=${encodeURIComponent(extra.search)}`);
+    if (parseInt(extra.skip, 10) > 0) parts.push(`skip=${parseInt(extra.skip, 10)}`);
+    const suffix = parts.length ? `/${parts.join('&')}.json` : '.json';
+
+    const data = await this.request(`${this.baseUrl}/catalog/${reqType}/${catalogId}${suffix}`);
     return ((data && data.metas) || []).map((meta) => this.normalizeMeta(meta, reqType));
   }
 
   async searchType(query, type) {
-    const qNorm = normalizeText(query);
-    if (!qNorm) return [];
-
+    if (!query) return [];
     const catalogs = type === 'movie' ? K20_MOVIE_CATALOGS : K20_SERIES_CATALOGS;
-    const results = await Promise.allSettled(catalogs.map((id) => this.fetchCatalog(type, id)));
-    const seen = new Set();
-    const matched = [];
-
-    for (const res of results) {
-      if (res.status !== 'fulfilled') continue;
-      for (const item of res.value || []) {
-        if (seen.has(item.nativeId)) continue;
-        seen.add(item.nativeId);
-        const nameNorm = normalizeText(item.name);
-        if (nameNorm.includes(qNorm) || qNorm.includes(nameNorm)) {
-          matched.push(item);
-        }
-      }
+    for (const catalogId of catalogs) {
+      const items = await this.fetchCatalog(type, catalogId, { search: query });
+      if (items.length) return items;
     }
-    return matched;
+    return [];
   }
 
   async search(query) {
@@ -120,11 +101,16 @@ class K20Provider extends BaseProvider {
 
   async listCatalog(kind, extra = {}) {
     const type = kind === 'series' ? 'series' : 'movie';
-    if (extra.search) return (await this.searchType(extra.search, type)).map((item) => this.toMeta(item));
+    if (extra.search) {
+      return (await this.searchType(extra.search, type)).map((item) => this.toMeta(item));
+    }
 
-    const catalogId = type === 'movie' ? K20_MOVIE_CATALOGS[0] : K20_SERIES_CATALOGS[0];
-    const items = await this.fetchCatalog(type, catalogId);
-    return items.map((item) => this.toMeta(item));
+    const catalogs = type === 'movie' ? K20_MOVIE_CATALOGS : K20_SERIES_CATALOGS;
+    for (const catalogId of catalogs) {
+      const items = await this.fetchCatalog(type, catalogId, extra);
+      if (items.length) return items.map((item) => this.toMeta(item));
+    }
+    return [];
   }
 
   async detail(slug) {
