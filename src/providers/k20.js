@@ -4,7 +4,14 @@ const BaseProvider = require('./base');
 const { cached, detectAudio, parseEpNum, qualityFromText } = require('../utils');
 const { CONFIG } = require('../config');
 
-const K20_SOURCES = ['nguonc', 'hh3d', 'stp', 'vsmov', 'yan'];
+const K20_SERIES_CATALOGS = [
+  'animevietsub-series',
+  'animevietsub-latest',
+  'animevietsub-completed',
+  'animevietsub-hh3d'
+];
+
+const K20_MOVIE_CATALOGS = ['animevietsub-movie'];
 
 function encodeNativeId(type, id) {
   return Buffer.from(JSON.stringify({ type, id }), 'utf8').toString('base64url');
@@ -13,7 +20,7 @@ function encodeNativeId(type, id) {
 function decodeNativeId(value) {
   try {
     const decoded = JSON.parse(Buffer.from(String(value || ''), 'base64url').toString('utf8'));
-    if (!decoded || !['movie', 'series'].includes(decoded.type) || !decoded.id) return null;
+    if (!decoded || !['movie', 'series', 'anime'].includes(decoded.type) || !decoded.id) return null;
     return { type: decoded.type, id: String(decoded.id) };
   } catch {
     return null;
@@ -33,15 +40,20 @@ class K20Provider extends BaseProvider {
     };
   }
 
-  catalogIds(type) {
-    return K20_SOURCES.map((source) => `${source}-${type}`);
+  catalogEntries(type) {
+    if (type === 'movie') {
+      return K20_MOVIE_CATALOGS.map((id) => ({ reqType: 'movie', catalogId: id }));
+    }
+    return K20_SERIES_CATALOGS.map((id) => ({ reqType: 'series', catalogId: id }));
   }
 
   normalizeMeta(meta, fallbackType) {
-    const type = meta.type === 'series' ? 'series' : meta.type === 'movie' ? 'movie' : fallbackType;
+    const rawType = meta.type === 'anime' ? 'series' : meta.type;
+    const type = rawType === 'series' ? 'series' : rawType === 'movie' ? 'movie' : fallbackType;
+    const nativeType = meta.type || fallbackType;
     return {
       nativeId: String(meta.id || ''),
-      slug: encodeNativeId(type, meta.id),
+      slug: encodeNativeId(nativeType, meta.id),
       type,
       name: meta.name,
       originalName: meta.name,
@@ -67,21 +79,23 @@ class K20Provider extends BaseProvider {
     };
   }
 
-  async fetchCatalog(type, catalogId, extra = {}) {
+  async fetchCatalog(reqType, catalogId, extra = {}) {
     let suffix = '';
     if (extra.search) suffix = `/search=${encodeURIComponent(extra.search)}.json`;
     else if (parseInt(extra.skip, 10) > 0) suffix = `/skip=${parseInt(extra.skip, 10)}.json`;
     else suffix = '.json';
 
-    const data = await this.request(`${this.cfg.apiUrl}/catalog/${type}/${catalogId}${suffix}`);
-    return ((data && data.metas) || []).map((meta) => this.normalizeMeta(meta, type));
+    const data = await this.request(`${this.cfg.apiUrl}/catalog/${reqType}/${catalogId}${suffix}`);
+    return ((data && data.metas) || []).map((meta) => this.normalizeMeta(meta, reqType));
   }
 
   async searchType(query, type) {
     if (!query) return [];
     return (await cached(`k20:search:${type}:${query}`, 10 * 60 * 1000, async () => {
+      // Chỉ cần search trên 1 catalog đại diện (animevietsub-series / animevietsub-movie) để tránh trùng lặp request
+      const list = type === 'movie' ? ['animevietsub-movie'] : ['animevietsub-series'];
       const results = await Promise.allSettled(
-        this.catalogIds(type).map((catalogId) => this.fetchCatalog(type, catalogId, { search: query }))
+        list.map((catalogId) => this.fetchCatalog(type, catalogId, { search: query }))
       );
       return this.mergeItems(results);
     })) || [];
@@ -115,8 +129,9 @@ class K20Provider extends BaseProvider {
     const type = kind === 'series' ? 'series' : 'movie';
     if (extra.search) return (await this.searchType(extra.search, type)).map((item) => this.toMeta(item));
 
+    const entries = this.catalogEntries(type);
     const results = await Promise.allSettled(
-      this.catalogIds(type).map((catalogId) => this.fetchCatalog(type, catalogId, extra))
+      entries.map((e) => this.fetchCatalog(e.reqType, e.catalogId, extra))
     );
     return this.mergeItems(results).map((item) => this.toMeta(item));
   }
@@ -164,13 +179,16 @@ class K20Provider extends BaseProvider {
         };
       });
 
+      const normalizedType = native.type === 'movie' ? 'movie' : 'series';
+
       return {
         slug,
         nativeId: native.id,
+        nativeType: native.type,
         name: meta.name,
         originalName: meta.name,
         year: parseEpNum(meta.releaseInfo),
-        type: native.type,
+        type: normalizedType,
         quality: 'Auto',
         lang: '',
         poster: meta.poster,
@@ -224,8 +242,9 @@ class K20Provider extends BaseProvider {
     const nativeVideoId = this.pickNativeVideo(detail, season, episode);
     if (!nativeVideoId) return [];
 
+    const reqType = detail.nativeType || detail.type;
     const data = await this.request(
-      `${this.cfg.apiUrl}/stream/${detail.type}/${encodeURIComponent(nativeVideoId)}.json`
+      `${this.cfg.apiUrl}/stream/${reqType}/${encodeURIComponent(nativeVideoId)}.json`
     );
     return ((data && data.streams) || [])
       .map((stream) => this.mapStream(stream, detail, episode))
@@ -235,7 +254,8 @@ class K20Provider extends BaseProvider {
 
 module.exports = {
   K20Provider,
-  K20_SOURCES,
+  K20_SERIES_CATALOGS,
+  K20_MOVIE_CATALOGS,
   encodeNativeId,
   decodeNativeId,
   episodeNumber
