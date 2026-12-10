@@ -14,10 +14,9 @@ const K20_SERIES_CATALOGS = [
 
 const K20_MOVIE_CATALOGS = ['animevietsub-movie'];
 
-// Số trang tối đa lật mỗi catalog khi dựng chỉ mục (mỗi trang ~60 phim)
-const INDEX_PAGES_SERIES = 6;
-const INDEX_PAGES_MOVIE = 3;
 const PAGE_SIZE = 60;
+const BATCH_PAGES = 5; // Quét song song 5 trang mỗi đợt
+const MAX_SAFE_PAGES = 150; // Giới hạn an toàn tối đa 9.000 phim/danh mục
 
 function encodeNativeId(type, id) {
   return Buffer.from(JSON.stringify({ type, id }), 'utf8').toString('base64url');
@@ -37,7 +36,6 @@ function episodeNumber(video, index) {
   return parseEpNum(video && video.title) || parseInt(video && video.episode, 10) || index + 1;
 }
 
-// Chuẩn hóa chuỗi để so khớp không dấu, bỏ ký tự đặc biệt
 function normalizeText(str) {
   return String(str || '')
     .toLowerCase()
@@ -49,7 +47,6 @@ function normalizeText(str) {
     .trim();
 }
 
-// Rút tên Romaji/slug từ id kiểu "animevietsub:sousou-no-frieren-a5012"
 function slugToTitle(nativeId) {
   return String(nativeId || '')
     .replace(/^animevietsub:/i, '')
@@ -78,15 +75,12 @@ class K20Provider extends BaseProvider {
     }
 
     try {
-      console.log('[K20] Direct rong/bi chan, chuyen sang proxy VN:', url);
       const raw = await fetchHtmlWithFreeVnProxy(url, this.cfg.referer);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object') return parsed;
       }
-    } catch (err) {
-      console.warn('[K20] Loi parse JSON qua proxy VN:', err.message);
-    }
+    } catch (_) {}
 
     return direct || null;
   }
@@ -144,27 +138,66 @@ class K20Provider extends BaseProvider {
     return ((data && data.metas) || []).map((meta) => this.normalizeMeta(meta, reqType));
   }
 
-  // Dựng chỉ mục cục bộ bằng cách lật trang các catalog (cache 2 tiếng)
+  // Quét sạch toàn bộ các trang của 1 catalog cho đến khi hết phim
+  async crawlEntireCatalog(reqType, catalogId) {
+    const allItems = [];
+    const seenIds = new Set();
+
+    for (let startPage = 0; startPage < MAX_SAFE_PAGES; startPage += BATCH_PAGES) {
+      const batchTasks = [];
+      for (let offset = 0; offset < BATCH_PAGES; offset++) {
+        const page = startPage + offset;
+        const skip = page * PAGE_SIZE;
+        batchTasks.push(this.fetchCatalog(reqType, catalogId, skip > 0 ? { skip } : {}));
+      }
+
+      const results = await Promise.allSettled(batchTasks);
+      let reachedEnd = false;
+
+      for (const res of results) {
+        if (res.status !== 'fulfilled') {
+          reachedEnd = true;
+          continue;
+        }
+        const items = res.value || [];
+        if (items.length === 0) {
+          reachedEnd = true;
+          continue;
+        }
+        let addedInPage = 0;
+        for (const item of items) {
+          if (item.nativeId && !seenIds.has(item.nativeId)) {
+            seenIds.add(item.nativeId);
+            allItems.push(item);
+            addedInPage++;
+          }
+        }
+        // Nếu trang ít hơn PAGE_SIZE hoặc toàn phim trùng trang cũ -> đã chạm đáy
+        if (items.length < PAGE_SIZE || addedInPage === 0) {
+          reachedEnd = true;
+        }
+      }
+
+      if (reachedEnd) break;
+    }
+
+    return allItems;
+  }
+
+  // Dựng chỉ mục toàn bộ kho phim của K20 (cache 6 tiếng)
   async getCatalogIndex(type) {
     const isMovie = type === 'movie';
     return (
-      (await cached(`k20:index:${isMovie ? 'movie' : 'series'}`, 2 * 60 * 60 * 1000, async () => {
-        const catalogs = isMovie
-          ? ['animevietsub-movie']
-          : ['animevietsub-series', 'animevietsub-completed', 'animevietsub-hh3d'];
-        const maxPages = isMovie ? INDEX_PAGES_MOVIE : INDEX_PAGES_SERIES;
-        const tasks = [];
+      (await cached(`k20:full-index:${isMovie ? 'movie' : 'series'}`, 6 * 60 * 60 * 1000, async () => {
+        const catalogs = isMovie ? K20_MOVIE_CATALOGS : K20_SERIES_CATALOGS;
+        const reqType = isMovie ? 'movie' : 'series';
 
-        for (const catalogId of catalogs) {
-          for (let page = 0; page < maxPages; page++) {
-            const skip = page * PAGE_SIZE;
-            tasks.push(this.fetchCatalog(isMovie ? 'movie' : 'series', catalogId, skip > 0 ? { skip } : {}));
-          }
-        }
+        const results = await Promise.allSettled(
+          catalogs.map((catId) => this.crawlEntireCatalog(reqType, catId))
+        );
 
-        const results = await Promise.allSettled(tasks);
         const merged = this.mergeItems(results);
-        console.log(`[K20] Da dung chi muc ${isMovie ? 'movie' : 'series'}: ${merged.length} bo anime.`);
+        console.log(`[K20] Da quet TOAN BO kho ${reqType}: ${merged.length} bo anime.`);
         return merged;
       })) || []
     );
@@ -179,7 +212,6 @@ class K20Provider extends BaseProvider {
     const tokens = qNorm.split(' ').filter((w) => w.length >= 2);
     if (!tokens.length) return [];
 
-    // Chấm điểm mức độ khớp trên tên hiển thị và slug Romaji
     const scored = [];
     for (const item of index) {
       let score = 0;
@@ -264,7 +296,7 @@ class K20Provider extends BaseProvider {
     }
 
     if (!allHits.length) {
-      console.log('[K20] Khong tim thay trong chi muc:', queries.join(' | '));
+      console.log('[K20] Khong tim thay trong toan kho:', queries.join(' | '));
       return [];
     }
 
@@ -371,14 +403,14 @@ class K20Provider extends BaseProvider {
   }
 }
 
-// Tự động nạp sẵn chỉ mục sau khi server khởi động 5 giây
+// Tự động nạp sẵn toàn bộ chỉ mục sau khi server khởi động 4 giây
 setTimeout(() => {
   if (CONFIG.providers && CONFIG.providers.k20 && CONFIG.providers.k20.enabled) {
     const k20 = new K20Provider(CONFIG.providers.k20);
     k20.getCatalogIndex('series').catch(() => {});
     k20.getCatalogIndex('movie').catch(() => {});
   }
-}, 5000);
+}, 4000);
 
 module.exports = {
   K20Provider,
