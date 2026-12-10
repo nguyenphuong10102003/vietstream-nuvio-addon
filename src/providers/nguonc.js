@@ -1,9 +1,11 @@
 'use strict';
 
 const BaseProvider = require('./base');
-const { getJson, getText, stripHtml, mapImageUrl, cached, detectAudio } = require('../utils');
+const { getJson, getText, stripHtml, mapImageUrl, cached, parseEpNum } = require('../utils');
 
-const DEFAULT_WORKER_URL = 'https://nguonc-proxy.nguyenphuong10102003-do.workers.dev';
+// Nguồn NguonC — API công khai https://phim.nguonc.com/api
+// Một số phim trả m3u8 trực tiếp, một số chỉ có link embed StreamC
+// -> dùng bộ giải mã data-obf / Dean Edwards / regex m3u8, hoặc trả externalUrl.
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -35,12 +37,8 @@ function toMetaItem(it) {
 }
 
 class NguoncProvider extends BaseProvider {
-  get workerUrl() {
-    const raw = process.env.NGUONC_WORKER_URL || DEFAULT_WORKER_URL;
-    return String(raw || '').replace(/\/+$/, '');
-  }
-
   async request(url, opts = {}) {
+    // thử domain chính, lỗi thì thử domain dự phòng
     let data = await getJson(url, { headers: this.headers, ...opts });
     if (data) return data;
     for (const fb of this.cfg.apiFallbacks || []) {
@@ -59,9 +57,7 @@ class NguoncProvider extends BaseProvider {
       poster: it.poster,
       posterShape: 'poster',
       background: it.background,
-      releaseInfo:
-        [it.quality, it.lang, it.year].filter(Boolean).join(' · ') ||
-        (it.year ? String(it.year) : undefined),
+      releaseInfo: [it.quality, it.lang, it.year].filter(Boolean).join(' · ') || (it.year ? String(it.year) : undefined),
       year: it.year
     };
   }
@@ -69,9 +65,7 @@ class NguoncProvider extends BaseProvider {
   async search(q) {
     if (!q) return [];
     return cached(`nc:search:${q}`, 10 * 60 * 1000, async () => {
-      const data = await this.request(
-        `${this.cfg.apiUrl}/films/search?keyword=${encodeURIComponent(q)}&page=1`
-      );
+      const data = await this.request(`${this.cfg.apiUrl}/films/search?keyword=${encodeURIComponent(q)}&page=1`);
       const items = (data && data.items) || [];
       return items.map(toMetaItem);
     });
@@ -122,20 +116,18 @@ class NguoncProvider extends BaseProvider {
     });
   }
 
+  // Giải mã link embed StreamC -> m3u8
   async extractStreamC(embedUrl) {
     if (!embedUrl) return null;
     try {
       const origin = new URL(embedUrl).origin;
       const html = await getText(embedUrl, {
-        headers: {
-          'User-Agent': UA,
-          Referer: 'https://phim.nguonc.com/',
-          Origin: 'https://phim.nguonc.com'
-        },
+        headers: { 'User-Agent': UA, Referer: 'https://phim.nguonc.com/', Origin: 'https://phim.nguonc.com' },
         timeout: 6000
       });
       if (!html) return null;
 
+      // 1) data-obf: base64 JSON chứa { sUb, hD }
       const obf = html.match(/data-obf=["']([^"']+)["']/i);
       if (obf) {
         try {
@@ -143,9 +135,10 @@ class NguoncProvider extends BaseProvider {
           if (decoded && decoded.sUb) {
             return { m3u8: `${origin}/${decoded.sUb}`, referer: `${origin}/` };
           }
-        } catch (_) {}
+        } catch { /* ignore */ }
       }
 
+      // 2) Dean Edwards unpacker
       if (html.includes('eval(function(p,a,c,k,e,d)')) {
         const unpacked = unpackDeanEdwards(html);
         const sub = unpacked.match(/["'](eyJoIjoi[^"']+)["']/);
@@ -154,35 +147,20 @@ class NguoncProvider extends BaseProvider {
         if (direct) return { m3u8: direct[1], referer: `${origin}/` };
       }
 
+      // 3) regex m3u8 trực tiếp trong HTML
       const direct = html.match(/(https?:\/\/[^"'\s)]+\.m3u8[^"'\s)]*)/i);
       if (direct) return { m3u8: direct[1], referer: `${origin}/` };
-    } catch (_) {}
+    } catch { /* ignore */ }
     return null;
   }
 
   async extractStreamItem(ep) {
-    if (ep.m3u8) {
-      return { url: ep.m3u8 };
-    }
-
-    if (ep.embed && this.workerUrl) {
-      return {
-        url: `${this.workerUrl}/streamc?url=${encodeURIComponent(ep.embed)}`,
-        headers: { 'User-Agent': UA }
-      };
-    }
-
+    if (ep.m3u8) return { url: ep.m3u8 };
     if (ep.embed) {
       const extracted = await this.extractStreamC(ep.embed);
-      if (extracted) {
-        return {
-          url: extracted.m3u8,
-          headers: { 'User-Agent': UA, Referer: extracted.referer }
-        };
-      }
+      if (extracted) return { url: extracted.m3u8, headers: { 'User-Agent': UA, Referer: extracted.referer } };
       return { externalUrl: ep.embed };
     }
-
     return null;
   }
 
@@ -193,9 +171,9 @@ class NguoncProvider extends BaseProvider {
     for (const server of d.servers || []) {
       const ep = this.pickEpisode(server.items, epNum, isMovie);
       if (!ep) continue;
-      const src = await this.extractStreamItem(ep);
+      const src = await this.extractStreamItem(ep); // tuần tự: ít request song song
       if (!src) continue;
-      const audio = detectAudio(server.serverName, detectAudio(d.lang, 'Vietsub'));
+      const audio = require('../utils').detectAudio(server.serverName, require('../utils').detectAudio(d.lang, 'Vietsub'));
       streams.push(
         this.makeStream({
           movieName: d.name,
@@ -218,6 +196,7 @@ class NguoncProvider extends BaseProvider {
   }
 }
 
+// Unpacker Dean Edwards (p,a,c,k,e,d)
 function unpackDeanEdwards(packed) {
   const m = packed.match(
     /eval\(function\(p,a,c,k,e,d\)[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/
