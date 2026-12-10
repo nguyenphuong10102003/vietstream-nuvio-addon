@@ -14,6 +14,11 @@ const K20_SERIES_CATALOGS = [
 
 const K20_MOVIE_CATALOGS = ['animevietsub-movie'];
 
+// Số trang tối đa lật mỗi catalog khi dựng chỉ mục (mỗi trang ~60 phim)
+const INDEX_PAGES_SERIES = 6;
+const INDEX_PAGES_MOVIE = 3;
+const PAGE_SIZE = 60;
+
 function encodeNativeId(type, id) {
   return Buffer.from(JSON.stringify({ type, id }), 'utf8').toString('base64url');
 }
@@ -30,6 +35,27 @@ function decodeNativeId(value) {
 
 function episodeNumber(video, index) {
   return parseEpNum(video && video.title) || parseInt(video && video.episode, 10) || index + 1;
+}
+
+// Chuẩn hóa chuỗi để so khớp không dấu, bỏ ký tự đặc biệt
+function normalizeText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Rút tên Romaji/slug từ id kiểu "animevietsub:sousou-no-frieren-a5012"
+function slugToTitle(nativeId) {
+  return String(nativeId || '')
+    .replace(/^animevietsub:/i, '')
+    .replace(/-a\d+$/i, '')
+    .replace(/-/g, ' ')
+    .trim();
 }
 
 class K20Provider extends BaseProvider {
@@ -76,12 +102,17 @@ class K20Provider extends BaseProvider {
     const rawType = meta.type === 'anime' ? 'series' : meta.type;
     const type = rawType === 'series' ? 'series' : rawType === 'movie' ? 'movie' : fallbackType;
     const nativeType = meta.type || fallbackType;
+    const nativeId = String(meta.id || '');
+    const romajiFromSlug = slugToTitle(nativeId);
+
     return {
-      nativeId: String(meta.id || ''),
+      nativeId,
       slug: encodeNativeId(nativeType, meta.id),
       type,
       name: meta.name,
-      originalName: meta.name,
+      originalName: romajiFromSlug || meta.name,
+      _normName: normalizeText(meta.name),
+      _normSlug: normalizeText(romajiFromSlug),
       year: parseEpNum(meta.releaseInfo),
       poster: meta.poster,
       background: meta.background || meta.poster,
@@ -106,23 +137,70 @@ class K20Provider extends BaseProvider {
 
   async fetchCatalog(reqType, catalogId, extra = {}) {
     let suffix = '';
-    if (extra.search) suffix = `/search=${encodeURIComponent(extra.search)}.json`;
-    else if (parseInt(extra.skip, 10) > 0) suffix = `/skip=${parseInt(extra.skip, 10)}.json`;
+    if (parseInt(extra.skip, 10) > 0) suffix = `/skip=${parseInt(extra.skip, 10)}.json`;
     else suffix = '.json';
 
     const data = await this.requestJson(`${this.baseUrl}/catalog/${reqType}/${catalogId}${suffix}`);
     return ((data && data.metas) || []).map((meta) => this.normalizeMeta(meta, reqType));
   }
 
+  // Dựng chỉ mục cục bộ bằng cách lật trang các catalog (cache 2 tiếng)
+  async getCatalogIndex(type) {
+    const isMovie = type === 'movie';
+    return (
+      (await cached(`k20:index:${isMovie ? 'movie' : 'series'}`, 2 * 60 * 60 * 1000, async () => {
+        const catalogs = isMovie
+          ? ['animevietsub-movie']
+          : ['animevietsub-series', 'animevietsub-completed', 'animevietsub-hh3d'];
+        const maxPages = isMovie ? INDEX_PAGES_MOVIE : INDEX_PAGES_SERIES;
+        const tasks = [];
+
+        for (const catalogId of catalogs) {
+          for (let page = 0; page < maxPages; page++) {
+            const skip = page * PAGE_SIZE;
+            tasks.push(this.fetchCatalog(isMovie ? 'movie' : 'series', catalogId, skip > 0 ? { skip } : {}));
+          }
+        }
+
+        const results = await Promise.allSettled(tasks);
+        const merged = this.mergeItems(results);
+        console.log(`[K20] Da dung chi muc ${isMovie ? 'movie' : 'series'}: ${merged.length} bo anime.`);
+        return merged;
+      })) || []
+    );
+  }
+
   async searchType(query, type) {
     if (!query) return [];
-    return (await cached(`k20:search:${type}:${query}`, 10 * 60 * 1000, async () => {
-      const list = type === 'movie' ? ['animevietsub-movie'] : ['animevietsub-series'];
-      const results = await Promise.allSettled(
-        list.map((catalogId) => this.fetchCatalog(type, catalogId, { search: query }))
-      );
-      return this.mergeItems(results);
-    })) || [];
+    const index = await this.getCatalogIndex(type);
+    const qNorm = normalizeText(query);
+    if (!qNorm) return [];
+
+    const tokens = qNorm.split(' ').filter((w) => w.length >= 2);
+    if (!tokens.length) return [];
+
+    // Chấm điểm mức độ khớp trên tên hiển thị và slug Romaji
+    const scored = [];
+    for (const item of index) {
+      let score = 0;
+      if (item._normName === qNorm || item._normSlug === qNorm) {
+        score += 100;
+      } else if (item._normName.includes(qNorm) || item._normSlug.includes(qNorm)) {
+        score += 60;
+      } else {
+        let matchedTokens = 0;
+        for (const tk of tokens) {
+          if (item._normName.includes(tk) || item._normSlug.includes(tk)) matchedTokens++;
+        }
+        if (matchedTokens === tokens.length) score += 40;
+        else if (matchedTokens > 0 && matchedTokens / tokens.length >= 0.6) score += matchedTokens * 10;
+      }
+
+      if (score > 0) scored.push({ item, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((s) => s.item);
   }
 
   async search(query) {
@@ -165,7 +243,12 @@ class K20Provider extends BaseProvider {
 
   async resolveStream({ title, originalTitle, year, type = 'movie', season = 1, episode = 1 } = {}) {
     const mediaType = type === 'series' ? 'series' : 'movie';
-    const queries = [title, originalTitle].filter(Boolean);
+    const shortTerms = [title, originalTitle]
+      .filter(Boolean)
+      .map((t) => t.split(/[:\-–(]/)[0].trim())
+      .filter((t) => t.length >= 3);
+
+    const queries = [...new Set([originalTitle, title, ...shortTerms].filter(Boolean))];
     const allHits = [];
     const seen = new Set();
 
@@ -177,19 +260,15 @@ class K20Provider extends BaseProvider {
           allHits.push(h);
         }
       }
-      // Dừng sớm nếu đã tìm thấy kết quả khớp tên
-      const quickMatch = this.matchCandidates(allHits, { title, originalTitle, year, type: mediaType, season });
-      if (quickMatch.length) break;
+      if (allHits.length) break;
     }
 
-    // CHỈ lấy các kết quả thực sự khớp tên phim, tuyệt đối không lấy bừa hits[0]
-    const candidates = this.matchCandidates(allHits, { title, originalTitle, year, type: mediaType, season });
-    if (!candidates.length) {
-      console.log('[K20] Khong tim thay anime khop ten:', title, originalTitle || '');
+    if (!allHits.length) {
+      console.log('[K20] Khong tim thay trong chi muc:', queries.join(' | '));
       return [];
     }
 
-    for (const candidate of candidates.slice(0, 2)) {
+    for (const candidate of allHits.slice(0, 2)) {
       const streams = await this.streamsFromSlug(candidate.slug, mediaType, season, episode);
       if (streams.length) return streams;
     }
@@ -291,6 +370,15 @@ class K20Provider extends BaseProvider {
       .filter(Boolean);
   }
 }
+
+// Tự động nạp sẵn chỉ mục sau khi server khởi động 5 giây
+setTimeout(() => {
+  if (CONFIG.providers && CONFIG.providers.k20 && CONFIG.providers.k20.enabled) {
+    const k20 = new K20Provider(CONFIG.providers.k20);
+    k20.getCatalogIndex('series').catch(() => {});
+    k20.getCatalogIndex('movie').catch(() => {});
+  }
+}, 5000);
 
 module.exports = {
   K20Provider,
