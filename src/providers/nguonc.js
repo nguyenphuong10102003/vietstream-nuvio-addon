@@ -58,13 +58,14 @@ class NguoncProvider extends BaseProvider {
   }
 
   async search(q) {
-    if (!q) return [];
-    return cached(`nc:search:${q}`, 10 * 60 * 1000, async () => {
-      const data = await this.request(`${this.cfg.apiUrl}/films/search?keyword=${encodeURIComponent(q)}&page=1`);
-      const items = (data && data.items) || [];
-      return items.map(toMetaItem);
-    });
-  }
+  if (!q) return [];
+  return cached(`nc:search:${q}`, 10 * 60 * 1000, async () => {
+    const data = await this.request(`${this.cfg.apiUrl}/films/search?keyword=${encodeURIComponent(q)}&page=1`);
+    const items = (data && data.items) || [];
+    console.log(`[NguonC] Search "${q}" -> ${items.length} kết quả`);
+    return items.map(toMetaItem);
+  });
+}
 
   async listCatalog(kind, extra = {}) {
     const page = Math.max(1, Math.floor((parseInt(extra.skip, 10) || 0) / 10) + 1);
