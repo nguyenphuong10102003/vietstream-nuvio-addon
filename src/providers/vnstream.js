@@ -4,10 +4,9 @@ const BaseProvider = require('./base');
 const { getText, getJson, parseEpNum, detectAudio, cached, mapImageUrl } = require('../utils');
 const { CONFIG } = require('../config');
 
-// Nguồn VnStream — cobephim.biz:
-//  - API nội bộ: /movies/search, /episodes/by-idMovie/{id}, /movies/hot
-//  - Link xem: lấy m3u8 trực tiếp từ trang xem-phim (SSR React) hoặc giải mã embed (baseUrl + videoHash).
-
+const DEFAULT_SITE_URL = 'https://cobephim.rest';
+const DEFAULT_API_URL = 'https://cobephim.rest/api';
+const DEFAULT_REFERER = 'https://cobephim.rest/';
 const UA = CONFIG.userAgent;
 
 function unescapeSsr(body) {
@@ -29,11 +28,19 @@ function serverScore(name) {
 }
 
 class VnstreamProvider extends BaseProvider {
+  constructor(opts = {}) {
+    super(opts);
+    const cfg = this.cfg || {};
+    this.siteUrl = (cfg.siteUrl || DEFAULT_SITE_URL).replace(/\/+$/, '');
+    this.apiUrl = (cfg.apiUrl || DEFAULT_API_URL).replace(/\/+$/, '');
+    this.referer = cfg.referer || DEFAULT_REFERER;
+  }
+
   async search(q) {
     if (!q) return [];
     return cached(`vn:search:${q}`, 10 * 60 * 1000, async () => {
-      const data = await getJson(`${this.cfg.apiUrl}/movies/search?q=${encodeURIComponent(q)}`, {
-        headers: { 'User-Agent': UA, Referer: this.cfg.referer }
+      const data = await getJson(`${this.apiUrl}/movies/search?q=${encodeURIComponent(q)}`, {
+        headers: { 'User-Agent': UA, Referer: this.referer }
       });
       const result = (data && data.result) || [];
       return result.map((it) => ({
@@ -67,8 +74,8 @@ class VnstreamProvider extends BaseProvider {
     if (extra.search) return (await this.search(extra.search)).map((i) => this.toMeta(i));
 
     if (kind === 'moi') {
-      const data = await getJson(`${this.cfg.apiUrl}/movies/hot`, {
-        headers: { 'User-Agent': UA, Referer: this.cfg.referer }
+      const data = await getJson(`${this.apiUrl}/movies/hot`, {
+        headers: { 'User-Agent': UA, Referer: this.referer }
       });
       const result = (data && data.result) || [];
       return result.slice(0, 40).map((it) =>
@@ -76,16 +83,15 @@ class VnstreamProvider extends BaseProvider {
       );
     }
 
-    // Các mục còn lại scrape HTML danh sách (phim-bo, the-loai/...)
     const path =
       kind === 'bo'
-        ? `${this.cfg.siteUrl}/phim-bo?page=${page}`
-        : `${this.cfg.siteUrl}/the-loai/${kind}?page=${page}`;
+        ? `${this.siteUrl}/phim-bo?page=${page}`
+        : `${this.siteUrl}/the-loai/${kind}?page=${page}`;
     return cached(`vn:cat:${path}`, 30 * 60 * 1000, async () => {
-      let html = await getText(path, { headers: { 'User-Agent': UA, Referer: this.cfg.referer }, timeout: 10000 });
+      let html = await getText(path, { headers: { 'User-Agent': UA, Referer: this.referer }, timeout: 10000 });
       if (!html) return [];
       html = unescapeSsr(html);
-      const hostEsc = this.cfg.siteUrl.replace(/https?:\/\//, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const hostEsc = this.siteUrl.replace(/^https?:\/\//, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const re = new RegExp(`"url":"https?://${hostEsc}/phim/([^"]+)","name":"([^"]+)"`, 'g');
       const seen = new Set();
       const out = [];
@@ -100,11 +106,10 @@ class VnstreamProvider extends BaseProvider {
     });
   }
 
-  // Scrape trang chi tiết (SSR) để lấy id + imdb_id + năm
   async detailFromSite(slug) {
     return cached(`vn:detail:${slug}`, 60 * 60 * 1000, async () => {
-      let html = await getText(`${this.cfg.siteUrl}/phim/${encodeURIComponent(slug)}`, {
-        headers: { 'User-Agent': UA, Referer: this.cfg.referer },
+      let html = await getText(`${this.siteUrl}/phim/${encodeURIComponent(slug)}`, {
+        headers: { 'User-Agent': UA, Referer: this.referer },
         timeout: 10000
       });
       if (!html) return null;
@@ -167,23 +172,21 @@ class VnstreamProvider extends BaseProvider {
 
   async episodes(movieId) {
     return cached(`vn:eps:${movieId}`, 30 * 60 * 1000, async () => {
-      const data = await getJson(`${this.cfg.apiUrl}/episodes/by-idMovie/${movieId}`, {
-        headers: { 'User-Agent': UA, Referer: this.cfg.referer }
+      const data = await getJson(`${this.apiUrl}/episodes/by-idMovie/${movieId}`, {
+        headers: { 'User-Agent': UA, Referer: this.referer }
       });
       return Array.isArray(data) ? data : [];
     });
   }
 
-  // Lấy m3u8 từ trang xem phim của cobephim
   async watchM3u8(slug, epId) {
-    const url = `${this.cfg.siteUrl}/xem-phim/${encodeURIComponent(slug)}.${epId}`;
+    const url = `${this.siteUrl}/xem-phim/${encodeURIComponent(slug)}.${epId}`;
     let html = await getText(url, {
-      headers: { 'User-Agent': UA, Referer: `${this.cfg.siteUrl}/`, Accept: 'text/html' },
+      headers: { 'User-Agent': UA, Referer: `${this.siteUrl}/`, Accept: 'text/html' },
       timeout: 12000
     });
     if (!html) return null;
 
-    // HTML React SSR có thể escape dấu quote
     let m = html.match(/"link"\s*:\s*\\?"(https?:\/\/[^"\\]+?\.m3u8[^"\\]*)\\?"/);
     if (m) return m[1];
     m = html.match(/"link"\s*:\s*"(https?:\/\/[^"]+?\.m3u8[^"]*)"/);
@@ -200,7 +203,7 @@ class VnstreamProvider extends BaseProvider {
 
   async resolveEmbed(embedUrl) {
     const html = await getText(embedUrl, {
-      headers: { 'User-Agent': UA, Referer: `${this.cfg.siteUrl}/` },
+      headers: { 'User-Agent': UA, Referer: `${this.siteUrl}/` },
       timeout: 8000
     });
     if (!html) return null;
@@ -218,7 +221,6 @@ class VnstreamProvider extends BaseProvider {
     let eps = await this.episodes(d.id);
     if (!eps.length) return [];
 
-    // chọn tập
     let pool = eps;
     if (!isMovie) {
       const s = parseInt(season, 10) || 1;
@@ -233,7 +235,6 @@ class VnstreamProvider extends BaseProvider {
     }
     if (!pool.length) return [];
 
-    // mỗi server có bản ghi riêng cho cùng tập; sắp xếp theo mức ưu tiên audio
     const sorted = [...pool].sort((a, b) => serverScore(a.server) - serverScore(b.server));
     const streams = [];
     const used = new Set();
@@ -249,7 +250,7 @@ class VnstreamProvider extends BaseProvider {
           audio: detectAudio(ep.server, 'Vietsub'),
           quality: 'HD',
           url: m3u8,
-          headers: { 'User-Agent': UA, Referer: `${this.cfg.siteUrl}/` }
+          headers: { 'User-Agent': UA, Referer: `${this.siteUrl}/` }
         })
       );
     }
