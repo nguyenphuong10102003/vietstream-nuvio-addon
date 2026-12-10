@@ -58,14 +58,15 @@ class NguoncProvider extends BaseProvider {
   }
 
   async search(q) {
-  if (!q) return [];
-  return cached(`nc:search:${q}`, 10 * 60 * 1000, async () => {
-    const data = await this.request(`${this.cfg.apiUrl}/films/search?keyword=${encodeURIComponent(q)}&page=1`);
-    const items = (data && data.items) || [];
-    console.log(`[NguonC] Search "${q}" -> ${items.length} kết quả`);
-    return items.map(toMetaItem);
-  });
-}
+    if (!q) return [];
+    return cached(`nc:search:${q}`, 10 * 60 * 1000, async () => {
+      const reqUrl = `${this.cfg.apiUrl}/films/search?keyword=${encodeURIComponent(q)}&page=1`;
+      const data = await this.request(reqUrl);
+      const items = (data && data.items) || [];
+      console.log(`[NguonC] Search "${q}" -> ${items.length} kết quả`);
+      return items.map(toMetaItem);
+    });
+  }
 
   async listCatalog(kind, extra = {}) {
     const page = Math.max(1, Math.floor((parseInt(extra.skip, 10) || 0) / 10) + 1);
@@ -131,7 +132,10 @@ class NguoncProvider extends BaseProvider {
           },
           timeout: 6500
         });
-        if (!html) return null;
+        if (!html) {
+          console.warn(`[NguonC] Không tải được HTML từ embed: ${embedUrl}`);
+          return null;
+        }
 
         // 1) data-obf: base64 JSON chứa { sUb, hD }
         const obf = html.match(/data-obf=["']([^"']+)["']/i);
@@ -139,7 +143,10 @@ class NguoncProvider extends BaseProvider {
           try {
             const decoded = JSON.parse(Buffer.from(obf[1], 'base64').toString('utf8'));
             if (decoded && decoded.sUb) {
-              const subUrl = decoded.sUb.startsWith('http') ? decoded.sUb : `${origin}/${decoded.sUb.replace(/^\/+/, '')}`;
+              const subUrl = decoded.sUb.startsWith('http')
+                ? decoded.sUb
+                : `${origin}/${decoded.sUb.replace(/^\/+/, '')}`;
+              console.log(`[NguonC] Giải mã thành công (data-obf): ${subUrl}`);
               return { m3u8: subUrl, referer: `${origin}/` };
             }
           } catch { /* ignore */ }
@@ -152,7 +159,9 @@ class NguoncProvider extends BaseProvider {
         // 3) Token sub dạng eyJoIjoi... (Base64 header HLS của StreamC)
         const subToken = cleanCode.match(/["'](eyJoIjoi[^"']+)["']/);
         if (subToken) {
-          return { m3u8: `${origin}/${subToken[1]}`, referer: `${origin}/` };
+          const m3u8Url = `${origin}/${subToken[1]}`;
+          console.log(`[NguonC] Giải mã thành công (eyJoIjoi): ${m3u8Url}`);
+          return { m3u8: m3u8Url, referer: `${origin}/` };
         }
 
         // 4) Chuỗi base64 trong atob("...") giải mã ra link m3u8
@@ -161,23 +170,30 @@ class NguoncProvider extends BaseProvider {
           try {
             const dec = Buffer.from(m[1], 'base64').toString('utf8');
             const m3u8InDec = dec.match(/(https?:\/\/[^"'\s)]+\.m3u8[^"'\s)]*)/i);
-            if (m3u8InDec) return { m3u8: m3u8InDec[1], referer: `${origin}/` };
+            if (m3u8InDec) {
+              console.log(`[NguonC] Giải mã thành công (atob): ${m3u8InDec[1]}`);
+              return { m3u8: m3u8InDec[1], referer: `${origin}/` };
+            }
           } catch { /* ignore */ }
         }
 
         // 5) Tìm trực tiếp link .m3u8 trong HTML / JS đã làm sạch dấu gạch chéo
         const direct = cleanCode.match(/(https?:\/\/[^"'\s)\\]+\.m3u8[^"'\s)\\]*)/i);
         if (direct) {
+          console.log(`[NguonC] Giải mã thành công (direct m3u8): ${direct[1]}`);
           return { m3u8: direct[1], referer: `${origin}/` };
         }
 
         // 6) Tìm link nguồn video trong cấu hình player (file: "...", source: "...")
-        const playerFile = cleanCode.match(/["']?(?:file|source|src|hlsUrl)["']?\s*:\s*["'](https?:\/\/[^"'\s]+(?:m3u8|playlist|master|hls)[^"'\s]*)["']/i);
+        const playerFile = cleanCode.match(
+          /["']?(?:file|source|src|hlsUrl)["']?\s*:\s*["'](https?:\/\/[^"'\s]+(?:m3u8|playlist|master|hls)[^"'\s]*)["']/i
+        );
         if (playerFile) {
+          console.log(`[NguonC] Giải mã thành công (player config): ${playerFile[1]}`);
           return { m3u8: playerFile[1], referer: `${origin}/` };
         }
 
-        console.warn(`[NguonC] Không tìm thấy m3u8 trong embed: ${embedUrl}`);
+        console.warn(`[NguonC] Không tìm thấy m3u8 trong embed: ${embedUrl} | Đoạn đầu HTML: ${html.slice(0, 180).replace(/\s+/g, ' ')}`);
       } catch (err) {
         console.warn(`[NguonC] Lỗi giải mã embed ${embedUrl}: ${err.message}`);
       }
@@ -186,6 +202,7 @@ class NguoncProvider extends BaseProvider {
   }
 
   async extractStreamItem(ep) {
+    console.log(`[NguonC] Dữ liệu tập "${ep.name}": m3u8=${ep.m3u8 || 'null'} | embed=${ep.embed || 'null'}`);
     if (ep.m3u8) {
       return {
         url: ep.m3u8,
@@ -218,44 +235,4 @@ class NguoncProvider extends BaseProvider {
       if (!ep) continue;
       const src = await this.extractStreamItem(ep);
       if (!src || !src.url) continue;
-      const audio = detectAudio(server.serverName, detectAudio(d.lang, 'Vietsub'));
-      streams.push(
-        this.makeStream({
-          movieName: d.name,
-          epLabel: isMovie ? ep.name || 'Full' : `Tập ${epNum}`,
-          audio,
-          quality: d.quality,
-          url: src.url,
-          headers: src.headers || { 'User-Agent': UA, Referer: this.cfg.referer }
-        })
-      );
-    }
-    return streams;
-  }
-
-  async streamsFromSlug(slug, type, season, episode) {
-    const d = await this.detail(slug);
-    if (!d) return [];
-    return this.streamsFromDetail(d, { season, episode });
-  }
-}
-
-function unpackDeanEdwards(packed) {
-  const m = packed.match(
-    /eval\(function\(p,a,c,k,e,d\)[\s\S]*?\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)/
-  );
-  if (!m) return packed;
-  let [, p, a, c, k] = m;
-  a = parseInt(a, 10);
-  c = parseInt(c, 10);
-  const keys = k.split('|');
-  const e = (cVal) =>
-    (cVal < a ? '' : e(Math.floor(cVal / a))) +
-    ((cVal = cVal % a) > 35 ? String.fromCharCode(cVal + 29) : cVal.toString(36));
-  while (c--) {
-    if (keys[c]) p = p.replace(new RegExp('\\b' + e(c) + '\\b', 'g'), keys[c]);
-  }
-  return p;
-}
-
-module.exports = { NguoncProvider };
+      const audio = detectAudio(server.serverName
