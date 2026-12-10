@@ -13,10 +13,7 @@ const K20_SERIES_CATALOGS = [
 ];
 
 const K20_MOVIE_CATALOGS = ['animevietsub-movie'];
-
-const PAGE_SIZE = 60;
-const BATCH_PAGES = 5; // Quét song song 5 trang mỗi đợt
-const MAX_SAFE_PAGES = 150; // Giới hạn an toàn tối đa 9.000 phim/danh mục
+const ANIMEVIETSUB_ORIGIN = 'https://animevietsub.nl';
 
 function encodeNativeId(type, id) {
   return Buffer.from(JSON.stringify({ type, id }), 'utf8').toString('base64url');
@@ -53,6 +50,72 @@ function slugToTitle(nativeId) {
     .replace(/-a\d+$/i, '')
     .replace(/-/g, ' ')
     .trim();
+}
+
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Bóc danh sách phim và slug từ HTML trang tìm kiếm animevietsub.nl
+function parseAnimeVietsubSearchHtml(html, fallbackType = 'series') {
+  if (!html) return [];
+  const items = [];
+  const seen = new Set();
+
+  // Tìm tất cả thẻ <a href=".../phim/<slug>-a<id>/...">
+  const linkRegex = /<a\b[^>]*href=["'](?:https?:\/\/[^"']+)?\/phim\/([a-z0-9-]+-a\d+)\/?["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let match;
+
+  while ((match = linkRegex.exec(html)) !== null) {
+    const rawSlug = match[1];
+    if (seen.has(rawSlug)) continue;
+
+    const fullTag = match[0];
+    const innerHtml = match[2];
+
+    const titleAttr = fullTag.match(/\btitle=["']([^"']+)["']/i);
+    const altAttr = innerHtml.match(/\balt=["']([^"']+)["']/i);
+    const h2Match = innerHtml.match(/<(?:h2|h3|strong|span)[^>]*>([\s\S]*?)<\/(?:h2|h3|strong|span)>/i);
+
+    const rawTitle = decodeHtmlEntities(
+      (titleAttr && titleAttr[1]) ||
+      (h2Match && h2Match[1].replace(/<[^>]+>/g, '')) ||
+      (altAttr && altAttr[1]) ||
+      slugToTitle(rawSlug)
+    );
+
+    if (!rawTitle || /^(xem phim|chi tiet|tap \d+)$/i.test(normalizeText(rawTitle))) continue;
+
+    const posterMatch = innerHtml.match(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["']/i);
+    const poster = posterMatch ? posterMatch[1] : '';
+
+    seen.add(rawSlug);
+    const nativeId = `animevietsub:${rawSlug}`;
+    const romajiFromSlug = slugToTitle(nativeId);
+
+    items.push({
+      nativeId,
+      slug: encodeNativeId(fallbackType, nativeId),
+      type: fallbackType,
+      name: rawTitle,
+      originalName: romajiFromSlug || rawTitle,
+      _normName: normalizeText(rawTitle),
+      _normSlug: normalizeText(romajiFromSlug),
+      year: 0,
+      poster,
+      background: poster,
+      description: 'Nguồn: AnimeVietsub (K20)'
+    });
+  }
+
+  return items;
 }
 
 class K20Provider extends BaseProvider {
@@ -129,91 +192,62 @@ class K20Provider extends BaseProvider {
     };
   }
 
-  async fetchCatalog(reqType, catalogId, extra = {}) {
-    let suffix = '';
-    if (parseInt(extra.skip, 10) > 0) suffix = `/skip=${parseInt(extra.skip, 10)}.json`;
-    else suffix = '.json';
-
-    const data = await this.requestJson(`${this.baseUrl}/catalog/${reqType}/${catalogId}${suffix}`);
+  async fetchCatalog(reqType, catalogId) {
+    const data = await this.requestJson(`${this.baseUrl}/catalog/${reqType}/${catalogId}.json`);
     return ((data && data.metas) || []).map((meta) => this.normalizeMeta(meta, reqType));
   }
 
-  // Quét sạch toàn bộ các trang của 1 catalog cho đến khi hết phim
-  async crawlEntireCatalog(reqType, catalogId) {
-    const allItems = [];
-    const seenIds = new Set();
-
-    for (let startPage = 0; startPage < MAX_SAFE_PAGES; startPage += BATCH_PAGES) {
-      const batchTasks = [];
-      for (let offset = 0; offset < BATCH_PAGES; offset++) {
-        const page = startPage + offset;
-        const skip = page * PAGE_SIZE;
-        batchTasks.push(this.fetchCatalog(reqType, catalogId, skip > 0 ? { skip } : {}));
-      }
-
-      const results = await Promise.allSettled(batchTasks);
-      let reachedEnd = false;
-
-      for (const res of results) {
-        if (res.status !== 'fulfilled') {
-          reachedEnd = true;
-          continue;
-        }
-        const items = res.value || [];
-        if (items.length === 0) {
-          reachedEnd = true;
-          continue;
-        }
-        let addedInPage = 0;
-        for (const item of items) {
-          if (item.nativeId && !seenIds.has(item.nativeId)) {
-            seenIds.add(item.nativeId);
-            allItems.push(item);
-            addedInPage++;
-          }
-        }
-        // Nếu trang ít hơn PAGE_SIZE hoặc toàn phim trùng trang cũ -> đã chạm đáy
-        if (items.length < PAGE_SIZE || addedInPage === 0) {
-          reachedEnd = true;
-        }
-      }
-
-      if (reachedEnd) break;
-    }
-
-    return allItems;
-  }
-
-  // Dựng chỉ mục toàn bộ kho phim của K20 (cache 6 tiếng)
-  async getCatalogIndex(type) {
+  // Lấy nhanh ~100 phim mới nhất từ catalog K20 để ưu tiên kiểm tra trước
+  async getHotCatalogCache(type) {
     const isMovie = type === 'movie';
     return (
-      (await cached(`k20:full-index:${isMovie ? 'movie' : 'series'}`, 6 * 60 * 60 * 1000, async () => {
+      (await cached(`k20:hot:${isMovie ? 'movie' : 'series'}`, 30 * 60 * 1000, async () => {
         const catalogs = isMovie ? K20_MOVIE_CATALOGS : K20_SERIES_CATALOGS;
         const reqType = isMovie ? 'movie' : 'series';
-
-        const results = await Promise.allSettled(
-          catalogs.map((catId) => this.crawlEntireCatalog(reqType, catId))
-        );
-
-        const merged = this.mergeItems(results);
-        console.log(`[K20] Da quet TOAN BO kho ${reqType}: ${merged.length} bo anime.`);
-        return merged;
+        const results = await Promise.allSettled(catalogs.map((catId) => this.fetchCatalog(reqType, catId)));
+        return this.mergeItems(results);
       })) || []
     );
   }
 
-  async searchType(query, type) {
-    if (!query) return [];
-    const index = await this.getCatalogIndex(type);
-    const qNorm = normalizeText(query);
-    if (!qNorm) return [];
+  // Tìm kiếm trực tiếp trên trang gốc animevietsub.nl để lấy slug chuẩn xác cho mọi bộ anime
+  async searchAnimeVietsubSite(query, type = 'series') {
+    const qClean = String(query || '').trim();
+    if (!qClean) return [];
 
+    return (
+      (await cached(`k20:avs-search:${type}:${normalizeText(qClean)}`, 60 * 60 * 1000, async () => {
+        const keywordSlug = encodeURIComponent(qClean).replace(/%20/g, '+');
+        const urls = [
+          `${ANIMEVIETSUB_ORIGIN}/tim-kiem/${keywordSlug}/`,
+          `${ANIMEVIETSUB_ORIGIN}/?s=${keywordSlug}`
+        ];
+
+        for (const searchUrl of urls) {
+          try {
+            const html = await fetchHtmlWithFreeVnProxy(searchUrl, `${ANIMEVIETSUB_ORIGIN}/`);
+            const parsed = parseAnimeVietsubSearchHtml(html, type);
+            if (parsed.length > 0) {
+              console.log(`[K20] Tim thay ${parsed.length} ket qua tren AnimeVietsub cho "${qClean}"`);
+              return parsed;
+            }
+          } catch (err) {
+            console.warn('[K20] Loi tim kiem AnimeVietsub:', err.message);
+          }
+        }
+        return [];
+      })) || []
+    );
+  }
+
+  scoreAndFilter(items, query) {
+    const qNorm = normalizeText(query);
+    if (!qNorm) return items;
     const tokens = qNorm.split(' ').filter((w) => w.length >= 2);
     if (!tokens.length) return [];
 
     const scored = [];
-    for (const item of index) {
+    for (const item of items) {
       let score = 0;
       if (item._normName === qNorm || item._normSlug === qNorm) {
         score += 100;
@@ -227,12 +261,25 @@ class K20Provider extends BaseProvider {
         if (matchedTokens === tokens.length) score += 40;
         else if (matchedTokens > 0 && matchedTokens / tokens.length >= 0.6) score += matchedTokens * 10;
       }
-
       if (score > 0) scored.push({ item, score });
     }
 
     scored.sort((a, b) => b.score - a.score);
     return scored.map((s) => s.item);
+  }
+
+  async searchType(query, type) {
+    if (!query) return [];
+
+    // Bước 1: Kiểm tra ngay trong danh sách phim mới cập nhật của K20 (0ms)
+    const hotItems = await this.getHotCatalogCache(type);
+    const hotMatches = this.scoreAndFilter(hotItems, query);
+    if (hotMatches.length > 0) return hotMatches;
+
+    // Bước 2: Tìm trực tiếp trên AnimeVietsub.nl cho các bộ cũ hơn (như Frieren, Uzaki-chan...)
+    const siteItems = await this.searchAnimeVietsubSite(query, type);
+    const siteMatches = this.scoreAndFilter(siteItems, query);
+    return siteMatches.length > 0 ? siteMatches : siteItems;
   }
 
   async search(query) {
@@ -264,11 +311,11 @@ class K20Provider extends BaseProvider {
     if (extra.search) return (await this.searchType(extra.search, type)).map((item) => this.toMeta(item));
 
     const entries = this.catalogEntries(type);
-    const first = await this.fetchCatalog(entries[0].reqType, entries[0].catalogId, extra);
+    const first = await this.fetchCatalog(entries[0].reqType, entries[0].catalogId);
     if (entries.length === 1) return first.map((item) => this.toMeta(item));
 
     const restResults = await Promise.allSettled(
-      entries.slice(1).map((e) => this.fetchCatalog(e.reqType, e.catalogId, extra))
+      entries.slice(1).map((e) => this.fetchCatalog(e.reqType, e.catalogId))
     );
     return this.mergeItems([{ status: 'fulfilled', value: first }, ...restResults]).map((item) => this.toMeta(item));
   }
@@ -296,11 +343,11 @@ class K20Provider extends BaseProvider {
     }
 
     if (!allHits.length) {
-      console.log('[K20] Khong tim thay trong toan kho:', queries.join(' | '));
+      console.log('[K20] Khong tim thay anime:', queries.join(' | '));
       return [];
     }
 
-    for (const candidate of allHits.slice(0, 2)) {
+    for (const candidate of allHits.slice(0, 3)) {
       const streams = await this.streamsFromSlug(candidate.slug, mediaType, season, episode);
       if (streams.length) return streams;
     }
@@ -402,15 +449,6 @@ class K20Provider extends BaseProvider {
       .filter(Boolean);
   }
 }
-
-// Tự động nạp sẵn toàn bộ chỉ mục sau khi server khởi động 4 giây
-setTimeout(() => {
-  if (CONFIG.providers && CONFIG.providers.k20 && CONFIG.providers.k20.enabled) {
-    const k20 = new K20Provider(CONFIG.providers.k20);
-    k20.getCatalogIndex('series').catch(() => {});
-    k20.getCatalogIndex('movie').catch(() => {});
-  }
-}, 4000);
 
 module.exports = {
   K20Provider,
