@@ -2,6 +2,7 @@
 
 const BaseProvider = require('./base');
 const { getJson, getText, stripHtml, mapImageUrl, cached, detectAudio } = require('../utils');
+const { fetchHtmlWithFreeVnProxy } = require('../vn-proxy-fetcher');
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -122,17 +123,24 @@ class NguoncProvider extends BaseProvider {
     return cached(`nc:embed:${embedUrl}`, 30 * 60 * 1000, async () => {
       try {
         const origin = new URL(embedUrl).origin;
-        const html = await getText(embedUrl, {
+
+        let html = await getText(embedUrl, {
           headers: {
             'User-Agent': UA,
             Referer: 'https://phim.nguonc.com/',
             Origin: 'https://phim.nguonc.com',
             Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
           },
-          timeout: 6500
+          timeout: 3500
         });
+
+        if (!html || /Just a moment|cf-browser-verification|403 Forbidden/i.test(html)) {
+          console.log('[NguonC] Direct bi chan, chuyen sang proxy VN cho:', embedUrl);
+          html = await fetchHtmlWithFreeVnProxy(embedUrl, 'https://phim.nguonc.com/');
+        }
+
         if (!html) {
-          console.warn('[NguonC] Khong tai duoc HTML embed:', embedUrl);
+          console.warn('[NguonC] Khong tai duoc HTML embed ca qua proxy VN:', embedUrl);
           return null;
         }
 
@@ -192,7 +200,7 @@ class NguoncProvider extends BaseProvider {
           return { m3u8: playerFile[1], referer: `${origin}/` };
         }
 
-        console.warn('[NguonC] Khong tim thay m3u8 trong embed:', embedUrl);
+        console.warn('[NguonC] Da tai duoc HTML nhung chua khop mau m3u8:', embedUrl);
       } catch (err) {
         console.warn('[NguonC] Loi giai ma embed:', embedUrl, err.message);
       }
