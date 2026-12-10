@@ -5,8 +5,9 @@ const { cached, detectAudio, parseEpNum, qualityFromText } = require('../utils')
 const { CONFIG } = require('../config');
 const { fetchHtmlWithFreeVnProxy } = require('../vn-proxy-fetcher');
 
+const PRIMARY_AVS_ORIGIN = 'https://www.animevietsub.zone';
 const ANIMEVIETSUB_SHORTLINK = 'https://bit.ly/animevietsubtv';
-const FALLBACK_ORIGIN = 'https://animevietsub.nl';
+const K20_API_ORIGIN = 'https://anime.k-20.xyz';
 
 function encodeNativeId(type, slug) {
   return Buffer.from(JSON.stringify({ type, slug }), 'utf8').toString('base64url');
@@ -18,11 +19,15 @@ function decodeNativeId(value) {
     if (!decoded || !decoded.slug) return null;
     return {
       type: decoded.type === 'movie' ? 'movie' : 'series',
-      slug: String(decoded.slug)
+      slug: String(decoded.slug).replace(/^animevietsub:/i, '')
     };
   } catch {
     return null;
   }
+}
+
+function episodeNumber(video, index) {
+  return parseEpNum(video && video.title) || parseInt(video && video.episode, 10) || index + 1;
 }
 
 function normalizeText(str) {
@@ -55,37 +60,41 @@ function decodeHtmlEntities(str) {
     .trim();
 }
 
-// Bóc danh sách phim từ HTML AnimeVietsub
+// Bóc toàn bộ thẻ phim trên trang HTML của animevietsub.zone
 function parseAnimeListHtml(html, origin, fallbackType = 'series') {
   if (!html) return [];
   const items = [];
   const seen = new Set();
 
-  const cardRegex = /<a\b[^>]*href=["'](?:https?:\/\/[^"']+)?\/phim\/([a-z0-9-]+-a\d+)\/?["'][^>]*>([\s\S]*?)<\/a>/gi;
+  // Bắt mọi link dạng /phim/<slug>-a<id>/ hoặc /phim/<slug>/
+  const linkRegex = /<a\b[^>]*href=["'](?:https?:\/\/[^"']+)?\/phim\/([a-z0-9-]+?)\/?["'][^>]*>([\s\S]*?)<\/a>/gi;
   let match;
 
-  while ((match = cardRegex.exec(html)) !== null) {
+  while ((match = linkRegex.exec(html)) !== null) {
     const slug = match[1];
-    if (seen.has(slug)) continue;
+    if (!slug || seen.has(slug) || slug === 'xem-phim') continue;
 
     const fullTag = match[0];
     const innerHtml = match[2];
 
+    // Trích xuất tiêu đề từ title attribute, thẻ H2/H3/Title hoặc alt ảnh
     const titleAttr = fullTag.match(/\btitle=["']([^"']+)["']/i);
-    const h2Match = innerHtml.match(/<(?:h2|h3|strong|span)[^>]*class=["'][^"']*Title[^"']*["'][^>]*>([\s\S]*?)<\/(?:h2|h3|strong|span)>/i)
-      || innerHtml.match(/<(?:h2|h3|strong)[^>]*>([\s\S]*?)<\/(?:h2|h3|strong)>/i);
+    const titleClass = innerHtml.match(/<[^>]*class=["'][^"']*Title[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
+    const headingTag = innerHtml.match(/<(?:h2|h3|strong)[^>]*>([\s\S]*?)<\/(?:h2|h3|strong)>/i);
     const altAttr = innerHtml.match(/\balt=["']([^"']+)["']/i);
 
     const rawTitle = decodeHtmlEntities(
       (titleAttr && titleAttr[1]) ||
-      (h2Match && h2Match[1].replace(/<[^>]+>/g, '')) ||
+      (titleClass && titleClass[1].replace(/<[^>]+>/g, '')) ||
+      (headingTag && headingTag[1].replace(/<[^>]+>/g, '')) ||
       (altAttr && altAttr[1]) ||
       slugToTitle(slug)
     );
 
-    if (!rawTitle || /^(xem phim|chi tiet|tap \d+)$/i.test(normalizeText(rawTitle))) continue;
+    const normTitle = normalizeText(rawTitle);
+    if (!rawTitle || /^(xem phim|chi tiet|tap \d+|trailer|thong tin)$/i.test(normTitle)) continue;
 
-    const posterMatch = innerHtml.match(/<img\b[^>]*\b(?:data-src|src)=["']([^"']+)["']/i);
+    const posterMatch = innerHtml.match(/<img\b[^>]*\b(?:data-src|data-lazy-src|src)=["']([^"']+)["']/i);
     let poster = posterMatch ? posterMatch[1] : '';
     if (poster && poster.startsWith('//')) poster = `https:${poster}`;
     else if (poster && poster.startsWith('/')) poster = `${origin}${poster}`;
@@ -102,12 +111,12 @@ function parseAnimeListHtml(html, origin, fallbackType = 'series') {
       type: fallbackType,
       name: rawTitle,
       originalName: romajiFromSlug || rawTitle,
-      _normName: normalizeText(rawTitle),
+      _normName: normTitle,
       _normSlug: normalizeText(romajiFromSlug),
       year,
       poster,
       background: poster,
-      description: 'Nguồn: AnimeVietsub Direct'
+      description: 'Nguồn: AnimeVietsub (.zone)'
     });
   }
 
@@ -123,10 +132,29 @@ class K20Provider extends BaseProvider {
     };
   }
 
-  // Tự động lấy tên miền mới nhất từ bit.ly/animevietsubtv (cache 6 tiếng)
+  get k20BaseUrl() {
+    return String(this.cfg.apiUrl || K20_API_ORIGIN).replace(/\/+$/, '');
+  }
+
+  // Ưu tiên dùng https://www.animevietsub.zone, chỉ kiểm tra bit.ly khi cần dự phòng
   async getActiveOrigin() {
     return (
       (await cached('avs:active-origin', 6 * 60 * 60 * 1000, async () => {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const res = await fetch(PRIMARY_AVS_ORIGIN, {
+            method: 'HEAD',
+            redirect: 'follow',
+            signal: controller.signal,
+            headers: { 'User-Agent': CONFIG.userAgent }
+          });
+          clearTimeout(timer);
+          if (res && res.url && res.ok) {
+            return new URL(res.url).origin;
+          }
+        } catch (_) {}
+
         try {
           const res = await fetch(ANIMEVIETSUB_SHORTLINK, {
             method: 'GET',
@@ -134,19 +162,16 @@ class K20Provider extends BaseProvider {
             headers: { 'User-Agent': CONFIG.userAgent }
           });
           if (res && res.url && !res.url.includes('bit.ly')) {
-            const origin = new URL(res.url).origin;
-            console.log('[AnimeVietsub] Da giai ma domain moi nhat:', origin);
-            return origin;
+            return new URL(res.url).origin;
           }
-        } catch (err) {
-          console.warn('[AnimeVietsub] Loi giai ma bit.ly:', err.message);
-        }
-        return this.cfg.referer ? String(this.cfg.referer).replace(/\/+$/, '') : FALLBACK_ORIGIN;
-      })) || FALLBACK_ORIGIN
+        } catch (_) {}
+
+        return PRIMARY_AVS_ORIGIN;
+      })) || PRIMARY_AVS_ORIGIN
     );
   }
 
-  // Tải HTML trực tiếp trước, nếu bị chặn mới fallback sang proxy VN
+  // Tải HTML từ animevietsub.zone (thử trực tiếp trước, nếu bị chặn chuyển qua proxy VN)
   async fetchPageHtml(url, referer) {
     try {
       const controller = new AbortController();
@@ -157,28 +182,42 @@ class K20Provider extends BaseProvider {
         signal: controller.signal,
         headers: {
           ...this.headers,
-          Referer: referer || url
+          Referer: referer || `${PRIMARY_AVS_ORIGIN}/`
         }
       });
       clearTimeout(timer);
 
       if (res && res.ok) {
         const text = await res.text();
-        if (text && text.length > 500 && !/Just a moment|cf-browser-verification/i.test(text)) {
+        if (text && text.length > 500 && !/Just a moment|cf-browser-verification|Attention Required/i.test(text)) {
           return text;
         }
       }
     } catch (_) {}
 
-    // Fallback sang proxy VN nếu IP Render bị chặn
     try {
-      return await fetchHtmlWithFreeVnProxy(url, referer || url);
-    } catch (_) {
-      return '';
-    }
+      const viaProxy = await fetchHtmlWithFreeVnProxy(url, referer || `${PRIMARY_AVS_ORIGIN}/`);
+      if (viaProxy && viaProxy.length > 500) return viaProxy;
+    } catch (_) {}
+
+    return '';
   }
 
-  // Gửi POST lấy link stream trực tiếp từ API nội bộ của AnimeVietsub (/ajax/player)
+  async requestJson(url, opts = {}) {
+    const direct = await this.request(url, opts);
+    if (direct && (!Array.isArray(direct.metas) || direct.metas.length > 0)) {
+      return direct;
+    }
+    try {
+      const raw = await fetchHtmlWithFreeVnProxy(url, this.k20BaseUrl);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') return parsed;
+      }
+    } catch (_) {}
+    return direct || null;
+  }
+
   async fetchAjaxPlayer(origin, linkId, epId, referer) {
     const endpoint = `${origin}/ajax/player?v=2019a`;
     const body = new URLSearchParams({
@@ -207,9 +246,7 @@ class K20Provider extends BaseProvider {
         const json = await res.json();
         if (json && json.link) return json;
       }
-    } catch (err) {
-      console.warn('[AnimeVietsub] Loi gọi ajax/player:', err.message);
-    }
+    } catch (_) {}
     return null;
   }
 
@@ -231,7 +268,7 @@ class K20Provider extends BaseProvider {
     const qNorm = normalizeText(query);
     if (!qNorm) return items;
     const tokens = qNorm.split(' ').filter((w) => w.length >= 2);
-    if (!tokens.length) return items;
+    if (!tokens.length) return [];
 
     const scored = [];
     for (const item of items) {
@@ -260,19 +297,22 @@ class K20Provider extends BaseProvider {
     if (!qClean) return [];
 
     return (
-      (await cached(`avs:direct-search:${type}:${normalizeText(qClean)}`, 60 * 60 * 1000, async () => {
+      (await cached(`avs:zone-search:${type}:${normalizeText(qClean)}`, 60 * 60 * 1000, async () => {
         const origin = await this.getActiveOrigin();
-        const slugQuery = encodeURIComponent(qClean).replace(/%20/g, '+');
+        const plusQuery = encodeURIComponent(qClean).replace(/%20/g, '+');
+        const dashQuery = normalizeText(qClean).replace(/\s+/g, '-');
+
         const urls = [
-          `${origin}/tim-kiem/${slugQuery}/`,
-          `${origin}/?s=${slugQuery}`
+          `${origin}/tim-kiem/${plusQuery}/`,
+          `${origin}/tim-kiem/${dashQuery}/`,
+          `${origin}/?s=${plusQuery}`
         ];
 
         for (const url of urls) {
           const html = await this.fetchPageHtml(url, `${origin}/`);
           const parsed = parseAnimeListHtml(html, origin, type);
           if (parsed.length > 0) {
-            console.log(`[AnimeVietsub] Tim thay ${parsed.length} ket qua cho "${qClean}"`);
+            console.log(`[AnimeVietsub] Tim thay ${parsed.length} ket qua tren ${origin} cho "${qClean}"`);
             const filtered = this.scoreAndFilter(parsed, qClean);
             return filtered.length > 0 ? filtered : parsed;
           }
@@ -299,7 +339,24 @@ class K20Provider extends BaseProvider {
     const url = page > 1 ? `${origin}${path}trang-${page}.html` : `${origin}${path}`;
 
     const html = await this.fetchPageHtml(url, `${origin}/`);
-    return parseAnimeListHtml(html, origin, type).map((item) => this.toMeta(item));
+    const items = parseAnimeListHtml(html, origin, type);
+    if (items.length > 0) return items.map((item) => this.toMeta(item));
+
+    // Dự phòng nếu trang danh mục HTML bị chặn -> lấy danh sách từ K20 API
+    const k20Cat = type === 'movie' ? 'animevietsub-movie' : 'animevietsub-series';
+    const data = await this.requestJson(`${this.k20BaseUrl}/catalog/${type}/${k20Cat}.json`);
+    return ((data && data.metas) || []).map((m) => {
+      const cleanSlug = String(m.id || '').replace(/^animevietsub:/i, '');
+      return this.toMeta({
+        slug: encodeNativeId(type, cleanSlug),
+        type,
+        name: m.name,
+        poster: m.poster,
+        background: m.background || m.poster,
+        description: m.description || '',
+        year: parseEpNum(m.releaseInfo)
+      });
+    });
   }
 
   async resolveStream({ title, originalTitle, year, type = 'movie', season = 1, episode = 1 } = {}) {
@@ -336,6 +393,60 @@ class K20Provider extends BaseProvider {
     return [];
   }
 
+  // Bóc luồng trực tiếp qua K20 API bằng slug chuẩn lấy được từ animevietsub.zone
+  async streamsFromK20Api(nativeSlug, type, season, episode) {
+    const k20Id = `animevietsub:${nativeSlug}`;
+    const reqTypes = type === 'movie' ? ['movie', 'series'] : ['series', 'movie'];
+
+    for (const reqType of reqTypes) {
+      const metaData = await this.requestJson(
+        `${this.k20BaseUrl}/meta/${reqType}/${encodeURIComponent(k20Id)}.json`
+      );
+      const meta = metaData && metaData.meta;
+      if (!meta) continue;
+
+      const videos = Array.isArray(meta.videos) ? meta.videos : [];
+      const targetSeason = parseInt(season, 10) || 1;
+      const targetEpisode = parseInt(episode, 10) || 1;
+
+      let videoId = k20Id;
+      if (videos.length > 0) {
+        let match = videos.find((v, idx) => {
+          const s = parseInt(v.season, 10) || 1;
+          return s === targetSeason && episodeNumber(v, idx) === targetEpisode;
+        });
+        if (!match) match = videos.find((v, idx) => episodeNumber(v, idx) === targetEpisode);
+        if (!match && targetEpisode <= videos.length) match = videos[targetEpisode - 1];
+        if (!match || !match.id) continue;
+        videoId = String(match.id);
+      }
+
+      const streamData = await this.requestJson(
+        `${this.k20BaseUrl}/stream/${reqType}/${encodeURIComponent(videoId)}.json`
+      );
+      const rawStreams = (streamData && streamData.streams) || [];
+      if (rawStreams.length > 0) {
+        return rawStreams
+          .filter((s) => s && s.url)
+          .map((s) => {
+            const label = `${s.name || ''} ${s.title || ''}`;
+            const audio = detectAudio(label, 'Vietsub');
+            const quality = qualityFromText(label, '1080p');
+            const mapped = {
+              name: `AnimeVietsub\n${quality} · ${audio}`,
+              title: s.title || `${meta.name} • Tập ${targetEpisode}`,
+              url: s.url,
+              behaviorHints: s.behaviorHints ? { ...s.behaviorHints } : { notWebReady: false },
+              subtitles: Array.isArray(s.subtitles) ? s.subtitles : undefined
+            };
+            Object.defineProperty(mapped, '_providerId', { value: this.id, enumerable: false });
+            return mapped;
+          });
+      }
+    }
+    return [];
+  }
+
   async detail(slug) {
     const native = decodeNativeId(slug);
     if (!native) return null;
@@ -354,7 +465,6 @@ class K20Provider extends BaseProvider {
           .replace(/\s*-\s*AnimeVietsub.*$/i, '')
       );
 
-      // Bóc danh sách tập phim (<a ... data-id="..." ...>01</a>)
       const episodes = [];
       const seenEp = new Set();
       const epRegex = /<a\b[^>]*\bdata-id=["'](\d+)["'][^>]*>([\s\S]*?)<\/a>/gi;
@@ -388,6 +498,14 @@ class K20Provider extends BaseProvider {
   }
 
   async streamsFromSlug(slug, type, season, episode) {
+    const native = decodeNativeId(slug);
+    if (!native) return [];
+
+    // 1. Ưu tiên bóc luồng 1080p FHD siêu tốc qua K20 bằng slug chuẩn từ animevietsub.zone
+    const k20Streams = await this.streamsFromK20Api(native.slug, type, season, episode);
+    if (k20Streams.length > 0) return k20Streams;
+
+    // 2. Fallback: Gọi trực tiếp /ajax/player trên www.animevietsub.zone
     const detail = await this.detail(slug);
     if (!detail) return [];
 
@@ -400,7 +518,6 @@ class K20Provider extends BaseProvider {
 
     if (!epObj || !epObj.epId) return [];
 
-    // Lấy danh sách server phát của tập phim từ /ajax/episode
     const epPageUrl = `${origin}/phim/${detail.nativeSlug}/tap-${String(targetEp).padStart(2, '0')}-${epObj.epId}.html`;
     const epHtml = await this.fetchPageHtml(epPageUrl, detail.watchUrl);
 
