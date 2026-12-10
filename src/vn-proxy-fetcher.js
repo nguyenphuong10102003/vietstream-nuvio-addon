@@ -10,9 +10,6 @@ let proxyPoolCache = { list: [], expiresAt: 0 };
 let workingProxyCache = { proxy: null, expiresAt: 0 };
 let backgroundWarmerRunning = false;
 
-/**
- * Tải và gộp danh sách proxy IP Việt Nam từ 5 nguồn công cộng miễn phí
- */
 async function getVietnamProxyList() {
   if (Date.now() < proxyPoolCache.expiresAt && proxyPoolCache.list.length > 0) {
     return proxyPoolCache.list;
@@ -58,7 +55,7 @@ async function getVietnamProxyList() {
   return list;
 }
 
-function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi.com/', timeoutMs = 3500) {
+function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi.com/', timeoutMs = 3500, expectM3u8 = true) {
   return new Promise((resolve, reject) => {
     const targetUrl = new URL(targetUrlStr);
     const [proxyHost, proxyPortStr] = proxyIpPort.split(':');
@@ -84,6 +81,17 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
 
     const timer = setTimeout(() => done(new Error('Timeout')), timeoutMs);
 
+    const validateBody = (body) => {
+      if (expectM3u8) {
+        if (body.includes('#EXTM3U')) return done(null, body);
+        return done(new Error('Not M3U8'));
+      }
+      if (body && body.length > 100 && !/Just a moment|cf-browser-verification/i.test(body)) {
+        return done(null, body);
+      }
+      return done(new Error('Empty or CF blocked'));
+    };
+
     if (targetUrl.protocol === 'http:') {
       const req = http.request({
         host: proxyHost,
@@ -100,10 +108,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
         let body = '';
         res.setEncoding('utf8');
         res.on('data', (chunk) => { body += chunk; });
-        res.on('end', () => {
-          if (body.includes('#EXTM3U')) done(null, body);
-          else done(new Error('Not M3U8'));
-        });
+        res.on('end', () => validateBody(body));
       });
       req.on('error', (e) => done(e));
       req.end();
@@ -142,7 +147,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
             Host: targetUrl.host,
             'User-Agent': CONFIG.userAgent,
             Referer: referer,
-            Accept: '*/*',
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             Connection: 'close'
           }
         }, (httpsRes) => {
@@ -154,8 +159,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
           httpsRes.on('data', (chunk) => { body += chunk; });
           httpsRes.on('end', () => {
             try { tlsSocket.destroy(); } catch (_) {}
-            if (body.includes('#EXTM3U')) done(null, body);
-            else done(new Error('Blocked or HTML'));
+            validateBody(body);
           });
         });
 
@@ -171,7 +175,7 @@ function fetchViaHttpProxy(targetUrlStr, proxyIpPort, referer = 'https://phimapi
   });
 }
 
-async function raceProxyBatches(targetUrl, referer, maxBatches = 3, batchSize = 25) {
+async function raceProxyBatches(targetUrl, referer, maxBatches = 3, batchSize = 25, expectM3u8 = true) {
   const pool = await getVietnamProxyList();
   if (!pool.length) return null;
 
@@ -185,7 +189,7 @@ async function raceProxyBatches(targetUrl, referer, maxBatches = 3, batchSize = 
     try {
       const winner = await Promise.any(
         batch.map(async (proxy) => {
-          const text = await fetchViaHttpProxy(targetUrl, proxy, referer, 3200);
+          const text = await fetchViaHttpProxy(targetUrl, proxy, referer, 3200, expectM3u8);
           return { proxy, text };
         })
       );
@@ -242,24 +246,31 @@ async function warmUpVietnamProxy() {
   }
 }
 
-// Lùi 8 giây sau khi khởi động để ưu tiên CPU load danh sách phim trên Nuvio trước
 setTimeout(() => { warmUpVietnamProxy().catch(() => {}); }, 8000);
 
-async function fetchM3u8WithFreeVnProxy(targetUrl, referer = 'https://phimapi.com/') {
+async function fetchWithVnProxyInternal(targetUrl, referer, expectM3u8) {
   if (workingProxyCache.proxy && Date.now() < workingProxyCache.expiresAt) {
     try {
-      const text = await fetchViaHttpProxy(targetUrl, workingProxyCache.proxy, referer, 3500);
+      const text = await fetchViaHttpProxy(targetUrl, workingProxyCache.proxy, referer, 3500, expectM3u8);
       if (text) return text;
     } catch (_) {
       workingProxyCache = { proxy: null, expiresAt: 0 };
     }
   }
 
-  const text = await raceProxyBatches(targetUrl, referer, 3, 25);
+  const text = await raceProxyBatches(targetUrl, referer, 3, 25, expectM3u8);
   if (!text) {
     console.warn('[VN-Proxy] Cả 75 proxy công cộng đều không phản hồi.');
   }
   return text;
 }
 
-module.exports = { fetchM3u8WithFreeVnProxy };
+async function fetchM3u8WithFreeVnProxy(targetUrl, referer = 'https://phimapi.com/') {
+  return fetchWithVnProxyInternal(targetUrl, referer, true);
+}
+
+async function fetchHtmlWithFreeVnProxy(targetUrl, referer = 'https://phim.nguonc.com/') {
+  return fetchWithVnProxyInternal(targetUrl, referer, false);
+}
+
+module.exports = { fetchM3u8WithFreeVnProxy, fetchHtmlWithFreeVnProxy };
